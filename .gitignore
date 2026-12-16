@@ -1,0 +1,4 @@
+AGENTS.md
+/termux-packages/
+/*.deb
+/*.tar.gz
