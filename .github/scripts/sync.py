@@ -1,0 +1,95 @@
+"""Resolve a stable Codex release and adapt its Termux recipe for the ARM64 build."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+
+patch = Path("patches/local-history.patch")
+recipe = Path("termux-packages/packages/codex/build.sh")
+
+
+def api(endpoint):
+    return json.loads(subprocess.check_output(["gh", "api", "repos/" + endpoint]))
+
+
+def plan():
+    latest = api("openai/codex/releases/latest")
+    tag = latest["tag_name"]
+    if latest["prerelease"] or not re.fullmatch(r"rust-v\d+\.\d+\.\d+", tag):
+        sys.exit(f"Unexpected stable release: {tag}")
+    version = tag.removeprefix("rust-v")
+    termux = api("termux/termux-packages/commits?path=packages/codex&per_page=1")[0]["sha"]
+    if not re.fullmatch("[0-9a-f]{40}", termux):
+        sys.exit("Invalid Termux revision")
+    inputs = dict(codex=version, termux=termux, patch_sha256=hashlib.sha256(patch.read_bytes()).hexdigest())
+    record = Path("upstream.json")
+    previous = json.loads(record.read_text()) if record.exists() else {}
+    if previous and tuple(map(int, version.split("."))) < tuple(map(int, previous["codex"].split("."))):
+        sys.exit("Refusing a Codex downgrade")
+    if all(previous.get(k) == v for k, v in inputs.items()) and os.environ["GITHUB_EVENT_NAME"] == "schedule":
+        print("Both upstreams and the history patch are unchanged.")
+        return
+    serial = previous.get("serial", 2) + 1
+    source = f"https://codeload.github.com/openai/codex/tar.gz/refs/tags/{tag}"
+    archive = Path("codex.tar.gz")
+    subprocess.run(["curl", "-fsSL", "--retry", "2", source, "-o", archive], check=True)
+    lock = subprocess.check_output(["tar", "xOf", archive, f"codex-{tag}/codex-rs/Cargo.lock"])
+    v8 = next(p for p in tomllib.loads(lock.decode())["package"] if p["name"] == "v8")
+    candidate = dict(**inputs, serial=serial, source=source,
+                     sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
+    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        print("candidate=" + json.dumps(candidate), file=out)
+        print("termux=" + termux, file=out)
+        print("lock=" + hashlib.sha256(lock).hexdigest(), file=out)
+        print("v8=" + hashlib.sha256(json.dumps(v8, sort_keys=True).encode()).hexdigest(), file=out)
+    print(f"Codex {version}, Termux {termux}, localhistory{serial}")
+
+
+def prepare():
+    info = json.loads(os.environ["CANDIDATE"])
+    text = recipe.read_text()
+    version = info["codex"]
+    official = re.search(r'^TERMUX_PKG_VERSION="([0-9.]+)"$', text, re.M)[1]
+    if tuple(map(int, official.split("."))) > tuple(map(int, version.split("."))):
+        sys.exit("Termux is ahead of the stable Codex release")
+    digest = re.search(r'^TERMUX_PKG_SHA256="?([0-9a-f]{64})"?$', text, re.M)[1]
+    if official == version and digest != info["sha256"]:
+        sys.exit("The source archive does not match the Termux checksum")
+    revision = re.search(r'^TERMUX_PKG_REVISION="?(\d+)"?$', text, re.M)
+    base = revision[1] if revision and official == version else "0"
+    suffix = f"{base}.localhistory{info['serial']}"
+    text = re.sub(r"^TERMUX_PKG_REVISION=.*\n", "", text, flags=re.M)
+    text = text.replace(f'TERMUX_PKG_VERSION="{official}"',
+                        f'TERMUX_PKG_VERSION="{version}"\nTERMUX_PKG_REVISION={suffix}')
+    text = text.replace(digest, info["sha256"])
+    shutil.copyfile(patch, recipe.parent / "local-history.diff")
+    # Keep Termux's own source patches, vendoring, build flags and package layout.
+    hooks = {
+        "termux_step_pre_configure() {": """termux_step_pre_configure() {
+    patch --batch --forward --fuzz=0 -p1 < "$TERMUX_PKG_BUILDER_DIR/local-history.diff"
+    export CARGO_NET_GIT_FETCH_WITH_CLI=true""",
+        "\t__fetch_rusty_v8": """    local cache="$TERMUX_SCRIPTDIR/.v8-cache"
+    if [[ -s "$cache/lib/librusty_v8.a" && -s "$cache/include/librusty_v8/src_binding.rs" ]]; then
+        cp -a "$cache/." "$TERMUX_PKG_TMPDIR/rusty_v8_prefix/"
+        echo "Reusing cached Android ARM64 V8"
+        return
+    fi
+    __fetch_rusty_v8""",
+        "\t__install_rusty_v8": '''    __install_rusty_v8
+    cp -a "$TERMUX_PKG_TMPDIR/rusty_v8_prefix/." "$TERMUX_SCRIPTDIR/.v8-cache/"''',
+    }
+    for anchor, replacement in hooks.items():
+        if text.splitlines().count(anchor) != 1:
+            sys.exit(f"Termux build hook changed: {anchor}")
+        text = text.replace("\n" + anchor + "\n", "\n" + replacement + "\n")
+    recipe.write_text(text)
+    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        print(f"version={version}-{suffix}", file=out)
+
+
+{"plan": plan, "prepare": prepare}[sys.argv[1]]()

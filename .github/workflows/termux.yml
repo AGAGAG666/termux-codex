@@ -1,28 +1,57 @@
-name: Termux Codex localhistory2
+name: Termux Codex ARM64
 on:
-  push:
-    branches: [build/localhistory2]
+  schedule:
+    - cron: '23 */6 * * *'
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/termux.yml
+      - .github/scripts/sync.py
+      - patches/local-history.patch
 
 permissions:
   contents: read
 
+concurrency:
+  group: termux-codex-main
+  cancel-in-progress: false
+
 jobs:
-  build:
+  plan:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 350
+    outputs:
+      candidate: ${{ steps.plan.outputs.candidate }}
+      termux: ${{ steps.plan.outputs.termux }}
+      lock: ${{ steps.plan.outputs.lock }}
+      v8: ${{ steps.plan.outputs.v8 }}
     steps:
-      - name: Check out patched Codex
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Check stable Codex and Termux recipe
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/sync.py plan
 
+  build:
+    needs: plan
+    if: needs.plan.outputs.candidate != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    outputs:
+      version: ${{ steps.recipe.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Check out Termux build tools
-        id: termux
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: termux/termux-packages
-          ref: 7cee0fbc1a64329584f4c22af6c399b66c1a2897
+          ref: ${{ needs.plan.outputs.termux }}
           path: termux-packages
           persist-credentials: false
 
@@ -30,7 +59,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: termux-packages/.v8-cache
-          key: v8-aarch64-v1-${{ steps.termux.outputs.commit }}-${{ hashFiles('version.patch', 'upstream/*/codex-rs/vendor/v8/**') }}
+          key: v8-aarch64-v2-${{ needs.plan.outputs.v8 }}-${{ hashFiles('termux-packages/packages/codex/**', 'termux-packages/scripts/properties.sh') }}
 
       - name: Cache Cargo downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -39,64 +68,24 @@ jobs:
             .cargo-cache/registry/index
             .cargo-cache/registry/cache
             .cargo-cache/git/db
-          key: cargo-aarch64-v1-${{ hashFiles('upstream/*/codex-rs/Cargo.lock') }}
+          key: cargo-aarch64-v1-${{ needs.plan.outputs.lock }}
           restore-keys: cargo-aarch64-v1-
 
-      - name: Prepare Android ARM64 recipe from this commit
-        shell: bash
+      - name: Prepare Android recipe with the independent history patch
+        id: recipe
+        env:
+          CANDIDATE: ${{ needs.plan.outputs.candidate }}
         run: |
-          patch -d termux-packages -p1 -F0 < version.patch
-          cd termux-packages
-          (cd packages/codex && find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum |
-            grep -F f285279e84c30535a31b35bda98132a4438d2ed8ab9b8c5fef7a914a647bd06a)
-          cp -a ../upstream/codex-rust-v0.178.0 snapshot
-          (cd snapshot && sha256sum codex-rs/tui/src/{resume_picker,app/{agents_overview_{actions_tests,discovery,threads},backend_registry}}.rs) > snapshot.sha256
-          # The snapshot already includes the Android patches and vendored cc and V8 wrappers.
-          cat >> packages/codex/build.sh <<'RECIPE'
-
-          TERMUX_PKG_REVISION=0.localhistory2
-          TERMUX_PKG_SKIP_SRC_EXTRACT=true
-          termux_step_post_get_source() {
-            cp -a "$TERMUX_SCRIPTDIR/snapshot/." "$TERMUX_PKG_SRCDIR/"
-          }
-          termux_step_patch_package() {
-            cd "$TERMUX_PKG_SRCDIR"
-            sha256sum -c "$TERMUX_SCRIPTDIR/snapshot.sha256"
-          }
-          termux_step_pre_configure() {
-            rm -f codex-rs/rust-toolchain.toml
-            termux_setup_rust
-            export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-            export CARGO_NET_GIT_FETCH_WITH_CLI=true
-          }
-          termux_step_configure() {
-            TERMUX_PKG_SRCDIR+="/codex-rs"
-            TERMUX_PKG_BUILDDIR+="/codex-rs"
-            termux_setup_rust
-            local cache="$TERMUX_SCRIPTDIR/.v8-cache"
-            local prefix="$TERMUX_PKG_TMPDIR/rusty_v8_prefix"
-            if [[ -s "$cache/lib/librusty_v8.a" && -s "$cache/include/librusty_v8/src_binding.rs" ]]; then
-              echo "Reusing cached Android ARM64 V8"
-              cp -a "$cache/." "$prefix/"
-              return
-            fi
-            __fetch_rusty_v8
-            __build_rusty_v8
-            __install_rusty_v8
-            cp -a "$prefix/." "$cache/"
-          }
-          RECIPE
-          bash -n packages/codex/build.sh
+          python3 .github/scripts/sync.py prepare
+          bash -n termux-packages/packages/codex/build.sh
 
       - name: Make room for the NDK and V8 on the hosted runner
-        shell: bash
         run: |
           sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
           df -h .
 
       - name: Build V8, Codex and Code Mode host
         working-directory: termux-packages
-        shell: bash
         run: |
           mkdir -p "$GITHUB_WORKSPACE/.cargo-cache"
           export TERMUX_DOCKER_RUN_EXTRA_ARGS="--volume $GITHUB_WORKSPACE/.cargo-cache:/home/builder/.cargo"
@@ -105,10 +94,12 @@ jobs:
       - name: Verify package and both Android executables
         working-directory: termux-packages/output
         shell: bash
+        env:
+          VERSION: ${{ steps.recipe.outputs.version }}
         run: |
-          deb=codex_0.178.0-0.localhistory2_aarch64.deb
+          deb="codex_${VERSION}_aarch64.deb"
           test "$(dpkg-deb -f "$deb" Package)" = codex
-          test "$(dpkg-deb -f "$deb" Version)" = 0.178.0-0.localhistory2
+          test "$(dpkg-deb -f "$deb" Version)" = "$VERSION"
           test "$(dpkg-deb -f "$deb" Architecture)" = aarch64
           dpkg-deb -x "$deb" "$RUNNER_TEMP/verify"
           for name in codex codex-code-mode-host; do
@@ -120,12 +111,45 @@ jobs:
           done
           sha256sum "$deb" | tee "$deb.sha256"
 
-      - name: Upload Termux installer and SHA-256
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: codex-0.178.0-localhistory2-aarch64
+          name: codex-aarch64
           if-no-files-found: error
           compression-level: 0
           path: |
-            termux-packages/output/codex_0.178.0-0.localhistory2_aarch64.deb
-            termux-packages/output/codex_0.178.0-0.localhistory2_aarch64.deb.sha256
+            termux-packages/output/codex_${{ steps.recipe.outputs.version }}_aarch64.deb
+            termux-packages/output/codex_${{ steps.recipe.outputs.version }}_aarch64.deb.sha256
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: codex-aarch64
+          path: dist
+      - name: Record verified upstream versions and publish installer
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ needs.plan.outputs.candidate }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          deb="codex_${VERSION}_aarch64.deb"
+          cd dist
+          sha256sum "$deb" | cmp - "$deb.sha256"
+          cd ..
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          jq --arg version "$VERSION" --arg digest "$(cut -d' ' -f1 "dist/$deb.sha256")" \
+            '. + {package: $version, package_sha256: $digest}' <<< "$CANDIDATE" > upstream.json
+          git add -- upstream.json
+          git diff --cached --check
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Update Termux Codex to $VERSION [skip ci]"
+          git push origin HEAD:refs/heads/main
+          gh release create "termux-$VERSION" "dist/$deb" "dist/$deb.sha256" \
+            --target "$(git rev-parse HEAD)" --title "Termux Codex $VERSION · ARM64" \
+            --notes "Termux ARM64 自定义构建，包含本地会话列表补丁。已校验包版本、架构、Android 链接器和 SHA-256。未做真机运行测试。构建记录见 $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

@@ -1,0 +1,289 @@
+--- a/codex-rs/tui/src/resume_picker.rs
++++ b/codex-rs/tui/src/resume_picker.rs
+@@ -425,6 +425,7 @@
+
+ struct AppServerPickerBackend {
+     uses_remote_filesystem: bool,
++    current_account_only: bool,
+     session: AppServerSession,
+     archive_request_handle: AppServerRequestHandle,
+     include_non_interactive: bool,
+@@ -445,6 +446,8 @@
+         .map(|session| {
+             let is_displayed_owner = session.backend_id() == displayed_owner;
+             AppServerPickerBackend {
++                current_account_only: session.uses_remote_workspace()
++                    || (is_displayed_owner && uses_remote_filesystem),
+                 uses_remote_filesystem: if is_displayed_owner {
+                     uses_remote_filesystem
+                 } else {
+@@ -604,10 +607,21 @@
+     config: &Config,
+     local_settings: &crate::local_settings::LocalSettings,
+     show_all: bool,
+-    app_servers: Vec<AppServerPickerBackend>,
++    mut app_servers: Vec<AppServerPickerBackend>,
+     displayed_owner: crate::backend_id::BackendId,
+     launch_context: SessionPickerLaunchContext,
+ ) -> Result<SessionSelection> {
++    // Match the local Agents inventory using the existing --all and
++    // --include-non-interactive filters.
++    let show_all = if let [local] = app_servers.as_mut_slice()
++        && !uses_remote_filesystem
++        && local.session.thread_params_mode() == crate::ThreadParamsMode::Embedded
++    {
++        local.include_non_interactive = true;
++        true
++    } else {
++        show_all
++    };
+     let has_multiple_backends = app_servers.len() > 1;
+     let Some(app_server) = app_servers
+         .iter()
+@@ -929,6 +943,7 @@
+     spawn_app_server_page_loaders(
+         vec![AppServerPickerBackend {
+             uses_remote_filesystem,
++            current_account_only: true,
+             session: app_server,
+             archive_request_handle,
+             include_non_interactive,
+@@ -953,6 +968,7 @@
+ fn spawn_app_server_source(backend: AppServerPickerBackend) -> sources::Source {
+     let AppServerPickerBackend {
+         uses_remote_filesystem,
++        current_account_only,
+         session: app_server,
+         archive_request_handle,
+         include_non_interactive,
+@@ -988,7 +1004,7 @@
+                             unreachable!("catalog cursors never reach a source")
+                         }
+                     });
+-                    let params = thread_list_params(
++                    let mut params = thread_list_params(
+                         cursor,
+                         cwd_filter,
+                         request.status,
+@@ -997,6 +1013,7 @@
+                         include_non_interactive,
+                         matches!(request.mode, PageLoadMode::StateDbOnly),
+                     );
++                    params.current_account_only = current_account_only;
+                     let page = tokio::select! {
+                         page = load_app_server_page(&mut app_server, params) => page,
+                         _ = bg_tx.closed() => continue,
+--- a/codex-rs/tui/src/app/agents_overview_actions_tests.rs
++++ b/codex-rs/tui/src/app/agents_overview_actions_tests.rs
+@@ -85,10 +85,14 @@
+                 .status,
+             ThreadStatus::Idle
+         );
+-        let threads = list_pinned_threads(&app_server.request_handle(), /*archived*/ false)
+-            .await
+-            .map_err(color_eyre::eyre::Report::msg)?
+-            .expect("embedded app server supports shared thread sections");
++        let threads = list_pinned_threads(
++            &app_server.request_handle(),
++            /*archived*/ false,
++            /*local_history*/ true,
++        )
++        .await
++        .map_err(color_eyre::eyre::Report::msg)?
++        .expect("embedded app server supports shared thread sections");
+         assert_eq!(
+             threads
+                 .iter()
+--- a/codex-rs/tui/src/app/agents_overview_discovery.rs
++++ b/codex-rs/tui/src/app/agents_overview_discovery.rs
+@@ -44,6 +44,7 @@
+ pub(crate) async fn list_pinned_threads(
+     handle: &AppServerRequestHandle,
+     archived: bool,
++    local_history: bool,
+ ) -> Result<Option<Vec<(Thread, bool)>>, String> {
+     let mut threads = Vec::new();
+     for source_kinds in [
+@@ -58,7 +59,7 @@
+                     request_id: RequestId::String(Uuid::new_v4().to_string()),
+                     params: ThreadListParams {
+                         include_attached_threads: false,
+-                        current_account_only: true,
++                        current_account_only: !local_history,
+                         included_thread_ids: None,
+                         excluded_thread_ids: None,
+                         originators: discovery_originators(handle),
+@@ -163,6 +164,7 @@
+
+ #[derive(Clone, Debug, Default)]
+ pub(crate) struct AgentsOverviewDiscovery {
++    pub(super) local_history: bool,
+     sources: [SourcePage; 2],
+     // Oldest row delivered by Cloud history discovery.
+     cloud_frontier: Option<(i64, String)>,
+@@ -194,10 +196,11 @@
+             other.exhausted = true;
+         }
+         let (left, right) = tokio::join!(
+-            interactive.fill(handle, Vec::new()),
++            interactive.fill(handle, Vec::new(), self.local_history),
+             other.fill(
+                 handle,
+-                vec![ThreadSourceKind::Exec, ThreadSourceKind::AppServer]
++                vec![ThreadSourceKind::Exec, ThreadSourceKind::AppServer],
++                self.local_history,
+             ),
+         );
+         let mut rows = Vec::new();
+@@ -247,7 +250,10 @@
+                 });
+                 return (rows, complete);
+             }
+-            let mut recent = Self::default();
++            let mut recent = Self {
++                local_history: self.local_history,
++                ..Self::default()
++            };
+             // Deliver both first pages, including new rows from the less active source.
+             let count = recent.sources.len() * PAGE_SIZE as usize;
+             let (rows, complete) = recent.next_batch(handle, count, /*search_sort*/ None).await;
+@@ -288,7 +294,7 @@
+         };
+         page.page_size = limit as u32;
+         page.sort_key = ThreadSortKey::UpdatedAt;
+-        if !page.fill(handle, Vec::new()).await {
++        if !page.fill(handle, Vec::new(), /*local_history*/ false).await {
+             if refresh_recent {
+                 self.cloud_refresh = Some(SourcePage::default());
+             }
+@@ -339,6 +345,7 @@
+         &mut self,
+         handle: &AppServerRequestHandle,
+         source_kinds: Vec<ThreadSourceKind>,
++        local_history: bool,
+     ) -> bool {
+         if self.exhausted || self.rows.len() >= PAGE_SIZE as usize {
+             return true;
+@@ -349,7 +356,7 @@
+                     request_id: RequestId::String(Uuid::new_v4().to_string()),
+                     params: ThreadListParams {
+                         include_attached_threads: false,
+-                        current_account_only: true,
++                        current_account_only: !local_history,
+                         included_thread_ids: None,
+                         excluded_thread_ids: None,
+                         attached_to_thread_id: None,
+@@ -508,7 +515,8 @@
+         let start_archived =
+             limit != 0 && !self.discovery.has_more() && self.include_archived && !self.archived;
+         if self.refresh_pins || start_archived {
+-            match list_pinned_threads(handle, /*archived*/ true).await {
++            match list_pinned_threads(handle, /*archived*/ true, self.discovery.local_history).await
++            {
+                 Ok(pins) => {
+                     self.pins = Some(
+                         pins.into_iter()
+@@ -528,7 +536,10 @@
+             return (Vec::new(), true);
+         }
+         if start_archived {
+-            self.discovery = AgentsOverviewDiscovery::default();
++            self.discovery = AgentsOverviewDiscovery {
++                local_history: self.discovery.local_history,
++                ..AgentsOverviewDiscovery::default()
++            };
+             self.archived = true;
+         }
+         for source in &mut self.discovery.sources {
+@@ -630,6 +641,7 @@
+             self.threads.overview.archived_pins.clear();
+             overview.search_id = search.id;
+         }
++        cursor.discovery.local_history = !app_server.uses_remote_workspace();
+         cursor.include_archived = app_server.thread_params_mode()
+             != crate::app_server_session::ThreadParamsMode::Cloud
+             && !matches!(handle, AppServerRequestHandle::Cloud(_));
+--- a/codex-rs/tui/src/app/backend_registry.rs
++++ b/codex-rs/tui/src/app/backend_registry.rs
+@@ -21,7 +21,7 @@
+ pub(super) struct BackendRegistry {
+     owners: HashMap<ThreadId, BackendId>,
+     cloud_backends: HashSet<BackendId>,
+-    connections: HashMap<BackendId, AppServerRequestHandle>,
++    connections: HashMap<BackendId, (AppServerRequestHandle, ThreadParamsMode)>,
+ }
+
+ impl BackendRegistry {
+@@ -52,8 +52,18 @@
+     }
+
+     pub(super) fn connect(&mut self, session: &AppServerSession) {
+-        self.connections
+-            .insert(session.backend_id(), session.request_handle());
++        self.connections.insert(
++            session.backend_id(),
++            (session.request_handle(), session.thread_params_mode()),
++        );
++    }
++
++    pub(super) fn uses_local_history(&self, owner: BackendId) -> bool {
++        // Local daemons and remote servers both use a Remote request handle.
++        matches!(
++            self.connections.get(&owner),
++            Some((_, ThreadParamsMode::Embedded))
++        )
+     }
+
+     pub(super) fn disconnect(&mut self, owner: BackendId) {
+@@ -69,18 +79,20 @@
+     }
+
+     pub(super) fn connected_cloud_owner(&self) -> Option<BackendId> {
+-        self.connections.iter().find_map(|(&owner, handle)| {
++        self.connections.iter().find_map(|(&owner, (handle, _))| {
+             matches!(handle, AppServerRequestHandle::Cloud(_)).then_some(owner)
+         })
+     }
+
+     pub(super) fn thread_path_convention(&self, thread_id: ThreadId) -> Option<PathConvention> {
+-        let handle = self.connections.get(&self.owner(thread_id)?)?;
++        let (handle, _) = self.connections.get(&self.owner(thread_id)?)?;
+         Platform::from_platform_os(handle.platform_os()).path_convention()
+     }
+
+     pub(super) fn request_handle(&self, owner: BackendId) -> Option<AppServerRequestHandle> {
+-        self.connections.get(&owner).cloned()
++        self.connections
++            .get(&owner)
++            .map(|(handle, _)| handle.clone())
+     }
+ }
+
+--- a/codex-rs/tui/src/app/agents_overview_threads.rs
++++ b/codex-rs/tui/src/app/agents_overview_threads.rs
+@@ -453,6 +453,7 @@
+             return;
+         }
+         let cloud = matches!(&request_handle, AppServerRequestHandle::Cloud(_));
++        let local_history = self.backend_registry.uses_local_history(backend_id);
+         let refill = overview.refill_count(backend_id);
+         let page_requested = initialized
+             && source_has_more
+@@ -573,7 +574,8 @@
+                 let mut threads = HashMap::new();
+                 let mut last_messages = HashMap::new();
+                 let mut recent_seed_complete = true;
+-                let pins = list_pinned_threads(&request_handle, /*archived*/ false).await;
++                let pins =
++                    list_pinned_threads(&request_handle, /*archived*/ false, local_history).await;
+                 let pinned_thread_ids = match pins {
+                     Ok(Some(pinned_threads)) => {
+                         let mut ids = Vec::with_capacity(pinned_threads.len());
+@@ -592,6 +594,7 @@
+                     }
+                 };
+                 if let Some(discovery) = &mut discovery {
++                    discovery.local_history = local_history;
+                     let loaded = async {
+                         if initialized {
+                             return Ok(ThreadLoadedListResponse {
