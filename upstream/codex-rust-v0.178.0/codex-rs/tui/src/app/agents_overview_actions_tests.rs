@@ -85,10 +85,14 @@ async fn pin_action_updates_shared_section_state() -> Result<()> {
                 .status,
             ThreadStatus::Idle
         );
-        let threads = list_pinned_threads(&app_server.request_handle(), /*archived*/ false)
-            .await
-            .map_err(color_eyre::eyre::Report::msg)?
-            .expect("embedded app server supports shared thread sections");
+        let threads = list_pinned_threads(
+            &app_server.request_handle(),
+            /*archived*/ false,
+            /*local_history*/ true,
+        )
+        .await
+        .map_err(color_eyre::eyre::Report::msg)?
+        .expect("embedded app server supports shared thread sections");
         assert_eq!(
             threads
                 .iter()

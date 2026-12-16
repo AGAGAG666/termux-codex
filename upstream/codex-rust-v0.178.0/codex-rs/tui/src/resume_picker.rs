@@ -426,6 +426,7 @@ impl ResumePickerAppServers {
 
 struct AppServerPickerBackend {
     uses_remote_filesystem: bool,
+    current_account_only: bool,
     session: AppServerSession,
     archive_request_handle: AppServerRequestHandle,
     include_non_interactive: bool,
@@ -446,6 +447,8 @@ fn resume_picker_backends(
         .map(|session| {
             let is_displayed_owner = session.backend_id() == displayed_owner;
             AppServerPickerBackend {
+                current_account_only: session.uses_remote_workspace()
+                    || (is_displayed_owner && uses_remote_filesystem),
                 uses_remote_filesystem: if is_displayed_owner {
                     uses_remote_filesystem
                 } else {
@@ -610,7 +613,7 @@ async fn run_resume_picker_with_launch_context(
     launch_context: SessionPickerLaunchContext,
 ) -> Result<SessionSelection> {
     // Match the local Agents inventory using the existing --all and
-    // --include-non-interactive filters. Keep account scoping in thread/list.
+    // --include-non-interactive filters.
     let show_all = if let [local] = app_servers.as_mut_slice()
         && !uses_remote_filesystem
         && local.session.thread_params_mode() == crate::ThreadParamsMode::Embedded
@@ -941,6 +944,7 @@ fn spawn_app_server_page_loader(
     spawn_app_server_page_loaders(
         vec![AppServerPickerBackend {
             uses_remote_filesystem,
+            current_account_only: true,
             session: app_server,
             archive_request_handle,
             include_non_interactive,
@@ -965,6 +969,7 @@ fn spawn_app_server_page_loaders(
 fn spawn_app_server_source(backend: AppServerPickerBackend) -> sources::Source {
     let AppServerPickerBackend {
         uses_remote_filesystem,
+        current_account_only,
         session: app_server,
         archive_request_handle,
         include_non_interactive,
@@ -1000,7 +1005,7 @@ fn spawn_app_server_source(backend: AppServerPickerBackend) -> sources::Source {
                             unreachable!("catalog cursors never reach a source")
                         }
                     });
-                    let params = thread_list_params(
+                    let mut params = thread_list_params(
                         cursor,
                         cwd_filter,
                         request.status,
@@ -1009,6 +1014,7 @@ fn spawn_app_server_source(backend: AppServerPickerBackend) -> sources::Source {
                         include_non_interactive,
                         matches!(request.mode, PageLoadMode::StateDbOnly),
                     );
+                    params.current_account_only = current_account_only;
                     let page = tokio::select! {
                         page = load_app_server_page(&mut app_server, params) => page,
                         _ = bg_tx.closed() => continue,

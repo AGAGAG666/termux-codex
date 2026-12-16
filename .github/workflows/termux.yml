@@ -1,0 +1,96 @@
+name: Termux Codex localhistory2
+on:
+  push:
+    branches: [build/localhistory2]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Check out patched Codex
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Check out Termux build tools
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: termux/termux-packages
+          ref: 7cee0fbc1a64329584f4c22af6c399b66c1a2897
+          path: termux-packages
+          persist-credentials: false
+
+      - name: Prepare Android ARM64 recipe from this commit
+        shell: bash
+        run: |
+          patch -d termux-packages -p1 -F0 < version.patch
+          cd termux-packages
+          (cd packages/codex && find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum |
+            grep -F f285279e84c30535a31b35bda98132a4438d2ed8ab9b8c5fef7a914a647bd06a)
+          cp -a ../upstream/codex-rust-v0.178.0 snapshot
+          (cd snapshot && sha256sum codex-rs/tui/src/{resume_picker,app/{agents_overview_{actions_tests,discovery,threads},backend_registry}}.rs) > snapshot.sha256
+          # The snapshot already includes the Android patches and vendored cc and V8 wrappers.
+          cat >> packages/codex/build.sh <<'RECIPE'
+
+          TERMUX_PKG_REVISION=0.localhistory2
+          TERMUX_PKG_SKIP_SRC_EXTRACT=true
+          termux_step_post_get_source() {
+            cp -a "$TERMUX_SCRIPTDIR/snapshot/." "$TERMUX_PKG_SRCDIR/"
+          }
+          termux_step_patch_package() {
+            cd "$TERMUX_PKG_SRCDIR"
+            sha256sum -c "$TERMUX_SCRIPTDIR/snapshot.sha256"
+          }
+          termux_step_pre_configure() {
+            rm -f codex-rs/rust-toolchain.toml
+            termux_setup_rust
+            export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+            export CARGO_NET_GIT_FETCH_WITH_CLI=true
+          }
+          RECIPE
+          bash -n packages/codex/build.sh
+
+      - name: Make room for the NDK and V8 on the hosted runner
+        shell: bash
+        run: |
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
+          df -h .
+
+      - name: Build V8, Codex and Code Mode host
+        working-directory: termux-packages
+        shell: bash
+        run: |
+          ./scripts/run-docker.sh ./build-package.sh -a aarch64 -I -j 3 codex
+
+      - name: Verify package and both Android executables
+        working-directory: termux-packages/output
+        shell: bash
+        run: |
+          deb=codex_0.178.0-0.localhistory2_aarch64.deb
+          test "$(dpkg-deb -f "$deb" Package)" = codex
+          test "$(dpkg-deb -f "$deb" Version)" = 0.178.0-0.localhistory2
+          test "$(dpkg-deb -f "$deb" Architecture)" = aarch64
+          dpkg-deb -x "$deb" "$RUNNER_TEMP/verify"
+          for name in codex codex-code-mode-host; do
+            bin="$RUNNER_TEMP/verify/data/data/com.termux/files/usr/bin/$name"
+            test -x "$bin"
+            readelf -h "$bin" | grep AArch64
+            readelf -lW "$bin" | grep -F /system/bin/linker64
+            readelf -d "$bin" | grep NEEDED
+          done
+          sha256sum "$deb" | tee "$deb.sha256"
+
+      - name: Upload Termux installer and SHA-256
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: codex-0.178.0-localhistory2-aarch64
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            termux-packages/output/codex_0.178.0-0.localhistory2_aarch64.deb
+            termux-packages/output/codex_0.178.0-0.localhistory2_aarch64.deb.sha256

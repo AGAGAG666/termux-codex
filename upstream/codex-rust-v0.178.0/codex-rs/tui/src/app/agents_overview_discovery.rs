@@ -44,6 +44,7 @@ fn listed_threads(page: ThreadListResponse) -> impl Iterator<Item = (Thread, boo
 pub(crate) async fn list_pinned_threads(
     handle: &AppServerRequestHandle,
     archived: bool,
+    local_history: bool,
 ) -> Result<Option<Vec<(Thread, bool)>>, String> {
     let mut threads = Vec::new();
     for source_kinds in [
@@ -58,7 +59,7 @@ pub(crate) async fn list_pinned_threads(
                     request_id: RequestId::String(Uuid::new_v4().to_string()),
                     params: ThreadListParams {
                         include_attached_threads: false,
-                        current_account_only: true,
+                        current_account_only: !local_history,
                         included_thread_ids: None,
                         excluded_thread_ids: None,
                         originators: discovery_originators(handle),
@@ -163,6 +164,7 @@ impl Default for SourcePage {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AgentsOverviewDiscovery {
+    pub(super) local_history: bool,
     sources: [SourcePage; 2],
     // Oldest row delivered by Cloud history discovery.
     cloud_frontier: Option<(i64, String)>,
@@ -194,10 +196,11 @@ impl AgentsOverviewDiscovery {
             other.exhausted = true;
         }
         let (left, right) = tokio::join!(
-            interactive.fill(handle, Vec::new()),
+            interactive.fill(handle, Vec::new(), self.local_history),
             other.fill(
                 handle,
-                vec![ThreadSourceKind::Exec, ThreadSourceKind::AppServer]
+                vec![ThreadSourceKind::Exec, ThreadSourceKind::AppServer],
+                self.local_history,
             ),
         );
         let mut rows = Vec::new();
@@ -247,7 +250,10 @@ impl AgentsOverviewDiscovery {
                 });
                 return (rows, complete);
             }
-            let mut recent = Self::default();
+            let mut recent = Self {
+                local_history: self.local_history,
+                ..Self::default()
+            };
             // Deliver both first pages, including new rows from the less active source.
             let count = recent.sources.len() * PAGE_SIZE as usize;
             let (rows, complete) = recent.next_batch(handle, count, /*search_sort*/ None).await;
@@ -288,7 +294,7 @@ impl AgentsOverviewDiscovery {
         };
         page.page_size = limit as u32;
         page.sort_key = ThreadSortKey::UpdatedAt;
-        if !page.fill(handle, Vec::new()).await {
+        if !page.fill(handle, Vec::new(), /*local_history*/ false).await {
             if refresh_recent {
                 self.cloud_refresh = Some(SourcePage::default());
             }
@@ -339,6 +345,7 @@ impl SourcePage {
         &mut self,
         handle: &AppServerRequestHandle,
         source_kinds: Vec<ThreadSourceKind>,
+        local_history: bool,
     ) -> bool {
         if self.exhausted || self.rows.len() >= PAGE_SIZE as usize {
             return true;
@@ -349,7 +356,7 @@ impl SourcePage {
                     request_id: RequestId::String(Uuid::new_v4().to_string()),
                     params: ThreadListParams {
                         include_attached_threads: false,
-                        current_account_only: true,
+                        current_account_only: !local_history,
                         included_thread_ids: None,
                         excluded_thread_ids: None,
                         attached_to_thread_id: None,
@@ -508,7 +515,8 @@ impl HistoryCursor {
         let start_archived =
             limit != 0 && !self.discovery.has_more() && self.include_archived && !self.archived;
         if self.refresh_pins || start_archived {
-            match list_pinned_threads(handle, /*archived*/ true).await {
+            match list_pinned_threads(handle, /*archived*/ true, self.discovery.local_history).await
+            {
                 Ok(pins) => {
                     self.pins = Some(
                         pins.into_iter()
@@ -528,7 +536,10 @@ impl HistoryCursor {
             return (Vec::new(), true);
         }
         if start_archived {
-            self.discovery = AgentsOverviewDiscovery::default();
+            self.discovery = AgentsOverviewDiscovery {
+                local_history: self.discovery.local_history,
+                ..AgentsOverviewDiscovery::default()
+            };
             self.archived = true;
         }
         for source in &mut self.discovery.sources {
@@ -630,6 +641,7 @@ impl App {
             self.threads.overview.archived_pins.clear();
             overview.search_id = search.id;
         }
+        cursor.discovery.local_history = !app_server.uses_remote_workspace();
         cursor.include_archived = app_server.thread_params_mode()
             != crate::app_server_session::ThreadParamsMode::Cloud
             && !matches!(handle, AppServerRequestHandle::Cloud(_));

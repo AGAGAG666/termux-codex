@@ -453,6 +453,7 @@ impl App {
             return;
         }
         let cloud = matches!(&request_handle, AppServerRequestHandle::Cloud(_));
+        let local_history = self.backend_registry.uses_local_history(backend_id);
         let refill = overview.refill_count(backend_id);
         let page_requested = initialized
             && source_has_more
@@ -573,7 +574,8 @@ impl App {
                 let mut threads = HashMap::new();
                 let mut last_messages = HashMap::new();
                 let mut recent_seed_complete = true;
-                let pins = list_pinned_threads(&request_handle, /*archived*/ false).await;
+                let pins =
+                    list_pinned_threads(&request_handle, /*archived*/ false, local_history).await;
                 let pinned_thread_ids = match pins {
                     Ok(Some(pinned_threads)) => {
                         let mut ids = Vec::with_capacity(pinned_threads.len());
@@ -592,6 +594,7 @@ impl App {
                     }
                 };
                 if let Some(discovery) = &mut discovery {
+                    discovery.local_history = local_history;
                     let loaded = async {
                         if initialized {
                             return Ok(ThreadLoadedListResponse {

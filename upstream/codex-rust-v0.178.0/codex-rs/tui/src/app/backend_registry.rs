@@ -21,7 +21,7 @@ use std::collections::HashSet;
 pub(super) struct BackendRegistry {
     owners: HashMap<ThreadId, BackendId>,
     cloud_backends: HashSet<BackendId>,
-    connections: HashMap<BackendId, AppServerRequestHandle>,
+    connections: HashMap<BackendId, (AppServerRequestHandle, ThreadParamsMode)>,
 }
 
 impl BackendRegistry {
@@ -52,8 +52,18 @@ impl BackendRegistry {
     }
 
     pub(super) fn connect(&mut self, session: &AppServerSession) {
-        self.connections
-            .insert(session.backend_id(), session.request_handle());
+        self.connections.insert(
+            session.backend_id(),
+            (session.request_handle(), session.thread_params_mode()),
+        );
+    }
+
+    pub(super) fn uses_local_history(&self, owner: BackendId) -> bool {
+        // Local daemons and remote servers both use a Remote request handle.
+        matches!(
+            self.connections.get(&owner),
+            Some((_, ThreadParamsMode::Embedded))
+        )
     }
 
     pub(super) fn disconnect(&mut self, owner: BackendId) {
@@ -69,18 +79,20 @@ impl BackendRegistry {
     }
 
     pub(super) fn connected_cloud_owner(&self) -> Option<BackendId> {
-        self.connections.iter().find_map(|(&owner, handle)| {
+        self.connections.iter().find_map(|(&owner, (handle, _))| {
             matches!(handle, AppServerRequestHandle::Cloud(_)).then_some(owner)
         })
     }
 
     pub(super) fn thread_path_convention(&self, thread_id: ThreadId) -> Option<PathConvention> {
-        let handle = self.connections.get(&self.owner(thread_id)?)?;
+        let (handle, _) = self.connections.get(&self.owner(thread_id)?)?;
         Platform::from_platform_os(handle.platform_os()).path_convention()
     }
 
     pub(super) fn request_handle(&self, owner: BackendId) -> Option<AppServerRequestHandle> {
-        self.connections.get(&owner).cloned()
+        self.connections
+            .get(&owner)
+            .map(|(handle, _)| handle.clone())
     }
 }
 
