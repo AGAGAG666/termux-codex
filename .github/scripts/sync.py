@@ -73,7 +73,7 @@ def prepare():
         "termux_step_pre_configure() {": """termux_step_pre_configure() {
     patch --batch --forward --fuzz=0 -p1 < "$TERMUX_PKG_BUILDER_DIR/local-history.diff"
     export CARGO_NET_GIT_FETCH_WITH_CLI=true""",
-        "\t__fetch_rusty_v8": """    local cache="$TERMUX_SCRIPTDIR/.v8-cache"
+        "\t__fetch_rusty_v8": """    local cache="$HOME/.cargo/termux-v8"
     if [[ -s "$cache/lib/librusty_v8.a" && -s "$cache/include/librusty_v8/src_binding.rs" ]]; then
         cp -a "$cache/." "$TERMUX_PKG_TMPDIR/rusty_v8_prefix/"
         echo "Reusing cached Android ARM64 V8"
@@ -81,7 +81,7 @@ def prepare():
     fi
     __fetch_rusty_v8""",
         "\t__install_rusty_v8": '''    __install_rusty_v8
-    cp -a "$TERMUX_PKG_TMPDIR/rusty_v8_prefix/." "$TERMUX_SCRIPTDIR/.v8-cache/"''',
+    cp -R "$TERMUX_PKG_TMPDIR/rusty_v8_prefix/." "$cache/"''',
     }
     for anchor, replacement in hooks.items():
         if text.splitlines().count(anchor) != 1:
