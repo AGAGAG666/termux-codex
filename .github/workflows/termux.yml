@@ -18,12 +18,29 @@ jobs:
           persist-credentials: false
 
       - name: Check out Termux build tools
+        id: termux
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: termux/termux-packages
           ref: 7cee0fbc1a64329584f4c22af6c399b66c1a2897
           path: termux-packages
           persist-credentials: false
+
+      - name: Cache Android ARM64 V8 library and bindings
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: termux-packages/.v8-cache
+          key: v8-aarch64-v1-${{ steps.termux.outputs.commit }}-${{ hashFiles('version.patch', 'upstream/*/codex-rs/vendor/v8/**') }}
+
+      - name: Cache Cargo downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .cargo-cache/registry/index
+            .cargo-cache/registry/cache
+            .cargo-cache/git/db
+          key: cargo-aarch64-v1-${{ hashFiles('upstream/*/codex-rs/Cargo.lock') }}
+          restore-keys: cargo-aarch64-v1-
 
       - name: Prepare Android ARM64 recipe from this commit
         shell: bash
@@ -52,6 +69,22 @@ jobs:
             export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
             export CARGO_NET_GIT_FETCH_WITH_CLI=true
           }
+          termux_step_configure() {
+            TERMUX_PKG_SRCDIR+="/codex-rs"
+            TERMUX_PKG_BUILDDIR+="/codex-rs"
+            termux_setup_rust
+            local cache="$TERMUX_SCRIPTDIR/.v8-cache"
+            local prefix="$TERMUX_PKG_TMPDIR/rusty_v8_prefix"
+            if [[ -s "$cache/lib/librusty_v8.a" && -s "$cache/include/librusty_v8/src_binding.rs" ]]; then
+              echo "Reusing cached Android ARM64 V8"
+              cp -a "$cache/." "$prefix/"
+              return
+            fi
+            __fetch_rusty_v8
+            __build_rusty_v8
+            __install_rusty_v8
+            cp -a "$prefix/." "$cache/"
+          }
           RECIPE
           bash -n packages/codex/build.sh
 
@@ -65,6 +98,8 @@ jobs:
         working-directory: termux-packages
         shell: bash
         run: |
+          mkdir -p "$GITHUB_WORKSPACE/.cargo-cache"
+          export TERMUX_DOCKER_RUN_EXTRA_ARGS="--volume $GITHUB_WORKSPACE/.cargo-cache:/home/builder/.cargo"
           ./scripts/run-docker.sh ./build-package.sh -a aarch64 -I -j 3 codex
 
       - name: Verify package and both Android executables
