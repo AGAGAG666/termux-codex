@@ -4,12 +4,15 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tomllib
 
-patch = Path("patches/local-history.patch")
+patch = b"".join(Path("patches", name).read_bytes() for name in (
+    "local-history.patch",
+    "composer-predictions.patch",
+    "empty-session-end.patch",
+))
 recipe = Path("termux-packages/packages/codex/build.sh")
 
 
@@ -26,13 +29,13 @@ def plan():
     termux = api("termux/termux-packages/commits?path=packages/codex&per_page=1")[0]["sha"]
     if not re.fullmatch("[0-9a-f]{40}", termux):
         sys.exit("Invalid Termux revision")
-    inputs = dict(codex=version, termux=termux, patch_sha256=hashlib.sha256(patch.read_bytes()).hexdigest())
+    inputs = dict(codex=version, termux=termux, patch_sha256=hashlib.sha256(patch).hexdigest())
     record = Path("upstream.json")
     previous = json.loads(record.read_text()) if record.exists() else {}
     if previous and tuple(map(int, version.split("."))) < tuple(map(int, previous["codex"].split("."))):
         sys.exit("Refusing a Codex downgrade")
     if all(previous.get(k) == v for k, v in inputs.items()) and os.environ["GITHUB_EVENT_NAME"] == "schedule":
-        print("Both upstreams and the history patch are unchanged.")
+        print("Both upstreams and the local patches are unchanged.")
         return
     serial = previous.get("serial", 2) + 1
     source = f"https://codeload.github.com/openai/codex/tar.gz/refs/tags/{tag}"
@@ -67,11 +70,11 @@ def prepare():
     text = text.replace(f'TERMUX_PKG_VERSION="{official}"',
                         f'TERMUX_PKG_VERSION="{version}"\nTERMUX_PKG_REVISION={suffix}')
     text = text.replace(digest, info["sha256"])
-    shutil.copyfile(patch, recipe.parent / "local-history.diff")
+    (recipe.parent / "codex-local.diff").write_bytes(patch)
     # Keep Termux's own source patches, vendoring, build flags and package layout.
     hooks = {
         "termux_step_pre_configure() {": """termux_step_pre_configure() {
-    patch --batch --forward --fuzz=0 -p1 < "$TERMUX_PKG_BUILDER_DIR/local-history.diff"
+    patch --batch --forward --fuzz=0 -p1 < "$TERMUX_PKG_BUILDER_DIR/codex-local.diff"
     export CARGO_NET_GIT_FETCH_WITH_CLI=true""",
         "\t__fetch_rusty_v8": """    local cache="$HOME/.cargo/termux-v8"
     if [[ -s "$cache/lib/librusty_v8.a" && -s "$cache/include/librusty_v8/src_binding.rs" ]]; then

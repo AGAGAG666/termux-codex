@@ -1,0 +1,416 @@
+--- a/codex-rs/tui/src/app_event.rs
++++ b/codex-rs/tui/src/app_event.rs
+@@ -954,6 +954,17 @@
+         id: String,
+     },
+
++    StartTabPrediction {
++        thread_id: ThreadId,
++        turn_id: String,
++        id: Uuid,
++        cancel: CancellationToken,
++    },
++    TabPredictionReady {
++        id: Uuid,
++        text: Option<String>,
++    },
++
+     /// Kick off an asynchronous file search for the given query (text after
+     /// the `@`). Previous searches may be cancelled by the app layer so there
+     /// is at most one in-flight search.
+--- a/codex-rs/tui/src/app/event_dispatch.rs
++++ b/codex-rs/tui/src/app/event_dispatch.rs
+@@ -2202,6 +2202,61 @@
+                 );
+                 self.skill_load_warnings.startup_complete = true;
+             }
++            AppEvent::StartTabPrediction { thread_id, turn_id, id, cancel } => {
++                if app_server.uses_embedded_app_server()
++                    && self.active_thread_id() == Some(thread_id)
++                    && !cancel.is_cancelled()
++                {
++                    let handle = app_server.request_handle();
++                    let tx = self.chat_widget.event_sender().clone();
++                    tokio::spawn(async move {
++                        use codex_app_server_protocol::ClientRequest;
++                        use codex_app_server_protocol::RequestId;
++                        use codex_app_server_protocol::ThreadSampleCancelParams;
++                        use codex_app_server_protocol::ThreadSampleCancelResponse;
++                        use codex_app_server_protocol::ThreadSampleParams;
++                        use codex_app_server_protocol::ThreadSampleResponse;
++
++                        let request_id = RequestId::String(id.to_string());
++                        let sample = handle.request_typed::<ThreadSampleResponse>(
++                            ClientRequest::ThreadSample {
++                                request_id: request_id.clone(),
++                                params: ThreadSampleParams {
++                                    thread_id: thread_id.to_string(),
++                                    expected_turn_id: turn_id,
++                                    prompt: concat!(
++                                        "Predict the next short message the user is likely to type. ",
++                                        "Write only their words in their language and style, in one line. ",
++                                        "Do not answer, use tools, or suggest new actions. ",
++                                        "If unclear, output only <none>."
++                                    ).to_string(),
++                                    disable_mcp: true,
++                                    interrupt_on_cancel: Some(true),
++                                    ..Default::default()
++                                },
++                            },
++                        );
++                        tokio::select! {
++                            biased;
++                            response = sample => {
++                                let text = response.ok().and_then(|sample| sample.text);
++                                tx.send(AppEvent::TabPredictionReady { id, text });
++                            }
++                            () = cancel.cancelled() => {
++                                let _ = handle.request_typed::<ThreadSampleCancelResponse>(
++                                    ClientRequest::ThreadSampleCancel {
++                                        request_id: RequestId::String(format!("cancel-{id}")),
++                                        params: ThreadSampleCancelParams { request_id },
++                                    },
++                                ).await;
++                            }
++                        }
++                    });
++                }
++            }
++            AppEvent::TabPredictionReady { id, text } => {
++                self.chat_widget.finish_tab_prediction(id, text);
++            }
+             AppEvent::StartFileSearch(query) => {
+                 app_server.task_search.cancel();
+                 self.file_search.on_user_query(query.clone());
+--- a/codex-rs/tui/src/chatwidget/protocol.rs
++++ b/codex-rs/tui/src/chatwidget/protocol.rs
+@@ -544,6 +544,9 @@
+         let mut question_drafts = None;
+         let live_turn =
+             replay_kind.is_none() && self.last_turn_id() == Some(notification.turn.id.as_str());
++        let predict_after_completion = live_turn
++            && self.turn_lifecycle.agent_turn_running
++            && notification.turn.status == TurnStatus::Completed;
+         let mut recourse = self.safety_recourse.take_if(|_| live_turn);
+         let was_replaying_turn_completion = self.thread_usage.replaying_turn_completion;
+         self.thread_usage.replaying_turn_completion = replay_kind.is_some();
+@@ -668,6 +671,21 @@
+             self.finish_realtime_turn(&notification.turn.id);
+         }
+         self.thread_usage.replaying_turn_completion = was_replaying_turn_completion;
++        if predict_after_completion
++            && self.view_id().parked_key().is_none()
++            && !self.is_user_turn_pending_or_running()
++            && !self.has_queued_follow_up_messages()
++            && let Some(thread_id) = self.thread_id()
++            && std::env::var("CODEX_TAB_PREDICTIONS").as_deref() != Ok("0")
++        {
++            self.bottom_pane.start_tab_prediction(thread_id, notification.turn.id);
++        }
++    }
++
++    pub(crate) fn finish_tab_prediction(&mut self, id: uuid::Uuid, text: Option<String>) {
++        if self.bottom_pane.finish_tab_prediction(id, text) {
++            self.request_redraw();
++        }
+     }
+
+     fn handle_item_started_notification(
+--- a/codex-rs/tui/src/chatwidget/constructor.rs
++++ b/codex-rs/tui/src/chatwidget/constructor.rs
+@@ -23,6 +23,7 @@
+     }
+
+     pub(crate) fn park_view(&mut self, key: crate::backend_id::ThreadKey) {
++        self.bottom_pane.clear_tab_prediction();
+         self.view_id().set_parked_key(Some(key));
+         if let Some(welcome) = &mut self.model_welcome {
+             welcome.park();
+--- a/codex-rs/tui/src/bottom_pane/mod.rs
++++ b/codex-rs/tui/src/bottom_pane/mod.rs
+@@ -829,6 +829,7 @@
+     }
+
+     fn push_view(&mut self, view: Box<dyn BottomPaneView>) {
++        self.clear_tab_prediction();
+         if self.key_chord_pending {
+             self.cancel_vim_count();
+         }
+@@ -1967,6 +1968,24 @@
+             status.update_inline_message(self.unified_exec_footer.summary_text());
+             status.update_hook_status_message(self.hook_status_message.clone());
+         }
++    }
++
++    pub(crate) fn start_tab_prediction(
++        &mut self,
++        thread_id: codex_protocol::ThreadId,
++        turn_id: String,
++    ) {
++        if !self.has_active_view() {
++            self.composer.start_tab_prediction(thread_id, turn_id);
++        }
++    }
++
++    pub(crate) fn finish_tab_prediction(&mut self, id: uuid::Uuid, text: Option<String>) -> bool {
++        self.composer.finish_tab_prediction(id, text)
++    }
++
++    pub(crate) fn clear_tab_prediction(&mut self) {
++        self.composer.clear_tab_prediction();
+     }
+
+     pub(crate) fn composer_is_empty(&self) -> bool {
+--- a/codex-rs/tui/src/bottom_pane/chat_composer.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer.rs
+@@ -5,6 +5,10 @@
+ //! Rich registers retain original payloads across draft clears and composer replacement;
+ //! only the live register transfers, not undo or repeat history. Copies receive fresh IDs and labels
+ //! before ordinary attachment pruning, including after each semantic repeat action.
++//!
++//! A prediction is only a placeholder on an idle, empty draft. Plain Tab copies it into
++//! the editable buffer without submitting. Input, paste, another task, and parking the
++//! view drop the pending request or visible suggestion. Normal Tab bindings then apply.
+ //!
+ //! It edits [`TextArea`] and attachments, routes popup keys, makes completed slash commands atomic,
+ //! and handles Enter/newlines. It shows Luna Reserve's yellow arrow and detects unbracketed paste
+@@ -666,7 +670,16 @@
+     }
+ }
+
++enum TabPrediction {
++    Pending {
++        id: uuid::Uuid,
++        _guard: tokio_util::sync::DropGuard,
++    },
++    Ready(String),
++}
++
+ pub(crate) struct ChatComposer {
++    tab_prediction: Option<TabPrediction>,
+     draft: DraftState,
+     popups: PopupState,
+     pub(super) picker_usage: PickerUsage,
+@@ -857,6 +870,7 @@
+             luna_reserve_active: false,
+             attachments: AttachmentState::default(),
+             placeholder_text,
++            tab_prediction: None,
+             blocks_direct_input: false,
+             is_task_running: false,
+             persistent_turn: false,
+@@ -1629,6 +1643,7 @@
+         mention_bindings: Vec<MentionBinding>,
+         command_prefix: CommandPrefixHandling,
+     ) {
++        self.clear_tab_prediction();
+         if !self.sparkle.history_preview {
+             if local_image_paths.is_empty() {
+                 self.note_sparkle_replaced_text(&text);
+@@ -2054,6 +2069,68 @@
+         }
+     }
+
++    fn can_predict(&self) -> bool {
++        self.draft.input_enabled
++            && !self.blocks_direct_input
++            && self.is_empty()
++            && !self.is_task_running
++            && !self.queue_submissions
++            && !self.is_in_paste_burst()
++            && !self.popups.active()
++            && self.history_search.is_none()
++            && !self.draft.textarea.is_vim_normal_mode()
++    }
++
++    pub(super) fn start_tab_prediction(
++        &mut self,
++        thread_id: codex_protocol::ThreadId,
++        turn_id: String,
++    ) {
++        if !self.can_predict() {
++            return;
++        }
++        let id = uuid::Uuid::new_v4();
++        let cancel = tokio_util::sync::CancellationToken::new();
++        self.tab_prediction = Some(TabPrediction::Pending {
++            id,
++            _guard: cancel.clone().drop_guard(),
++        });
++        self.app_event_tx.send(AppEvent::StartTabPrediction {
++            thread_id,
++            turn_id,
++            id,
++            cancel,
++        });
++    }
++
++    pub(super) fn finish_tab_prediction(&mut self, id: uuid::Uuid, text: Option<String>) -> bool {
++        if !matches!(
++            &self.tab_prediction,
++            Some(TabPrediction::Pending { id: pending, .. }) if *pending == id
++        ) {
++            return false;
++        }
++        self.clear_tab_prediction();
++        let Some(text) = text.as_deref().map(str::trim) else {
++            return false;
++        };
++        if !self.can_predict()
++            || text.is_empty()
++            || text == "<none>"
++            || text.starts_with(['!', '/'])
++            || text.chars().any(char::is_control)
++            || text.chars().count() > 160
++        {
++            return false;
++        }
++        self.tab_prediction = Some(TabPrediction::Ready(text.to_owned()));
++        true
++    }
++
++    pub(super) fn clear_tab_prediction(&mut self) {
++        self.tab_prediction = None;
++    }
++
+     /// Handle a key event coming from the main UI.
+     pub fn handle_key_event(&mut self, key_event: KeyEvent) -> (InputResult, bool) {
+         self.set_restricted_input_mode(/*mode*/ None);
+@@ -2063,6 +2140,16 @@
+
+         if matches!(key_event.kind, KeyEventKind::Release) {
+             return (InputResult::None, false);
++        }
++
++        if let Some(TabPrediction::Ready(text)) = self.tab_prediction.take()
++            && key_event.kind == KeyEventKind::Press
++            && key_event.code == KeyCode::Tab
++            && key_event.modifiers.is_empty()
++            && self.can_predict()
++        {
++            self.insert_str(&text);
++            return (InputResult::None, true);
+         }
+
+         let is_char = matches!(key_event.code, KeyCode::Char(_));
+@@ -4555,6 +4642,9 @@
+     }
+
+     pub fn set_task_running(&mut self, running: bool) {
++        if running {
++            self.clear_tab_prediction();
++        }
+         self.is_task_running = running;
+     }
+
+@@ -4988,7 +5078,10 @@
+         }
+         if !options.unfocused && (!self.draft.input_enabled || textarea_is_empty) {
+             let text = if self.draft.input_enabled {
+-                self.placeholder_text.as_str().to_string()
++                match &self.tab_prediction {
++                    Some(TabPrediction::Ready(text)) if self.can_predict() => format!("Tab ↹  {text}"),
++                    _ => self.placeholder_text.clone(),
++                }
+             } else {
+                 self.draft
+                     .input_disabled_placeholder
+@@ -10211,6 +10304,53 @@
+     }
+
+     #[test]
++    fn tab_prediction_becomes_an_editable_draft_and_enter_submits() {
++        let (mut composer, mut rx) = new_test_composer();
++        composer.start_tab_prediction(codex_protocol::ThreadId::new(), "turn".into());
++        let AppEvent::StartTabPrediction { id, .. } = rx.try_recv().unwrap() else {
++            panic!("missing sample request");
++        };
++        assert!(composer.finish_tab_prediction(id, Some("继续看看".into())));
++        assert!(composer.is_empty());
++        let (result, redraw) = composer.handle_key_event(KeyCode::Tab.into());
++        assert!(redraw && matches!(result, InputResult::None));
++        assert_eq!(composer.current_text(), "继续看看");
++        composer.insert_str("吧");
++        let (result, _) = composer.handle_key_event(KeyCode::Enter.into());
++        assert!(matches!(result, InputResult::Submitted { text, .. } if text == "继续看看吧"));
++    }
++
++    #[test]
++    fn tab_prediction_cancels_on_input_and_ignores_late_results() {
++        let (mut composer, mut rx) = new_test_composer();
++        composer.start_tab_prediction(codex_protocol::ThreadId::new(), "turn".into());
++        let AppEvent::StartTabPrediction { id, cancel, .. } = rx.try_recv().unwrap() else {
++            panic!("missing sample request");
++        };
++        composer.handle_key_event(KeyCode::Char('a').into());
++        assert!(cancel.is_cancelled());
++        assert!(!composer.finish_tab_prediction(id, Some("stale".into())));
++        composer.flush_pending_input();
++        assert_eq!(composer.current_text(), "a");
++    }
++
++    #[test]
++    fn tab_prediction_skips_existing_input_and_does_not_accept_commands() {
++        let (mut composer, mut rx) = new_test_composer();
++        let thread = codex_protocol::ThreadId::new();
++        for text in ["!cmd", "/quit", "<none>", "one\ntwo"] {
++            composer.start_tab_prediction(thread, "turn".into());
++            let AppEvent::StartTabPrediction { id, .. } = rx.try_recv().unwrap() else {
++                panic!("missing sample request");
++            };
++            assert!(!composer.finish_tab_prediction(id, Some(text.into())));
++        }
++        composer.handle_paste("my draft".into());
++        composer.start_tab_prediction(thread, "next".into());
++        assert!(composer.tab_prediction.is_none());
++    }
++
++    #[test]
+     fn tab_submits_when_no_task_running() {
+         use crossterm::event::KeyCode;
+         use crossterm::event::KeyEvent;
+--- a/codex-rs/tui/src/bottom_pane/chat_composer/paste_input.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer/paste_input.rs
+@@ -84,6 +84,7 @@
+     }
+
+     pub(crate) fn insert_str(&mut self, text: &str) {
++        self.clear_tab_prediction();
+         self.insert_str_at_target(
+             self.draft.textarea.edit_target(),
+             text,
+@@ -168,6 +169,7 @@
+
+     /// Classify an explicit paste before integrating text shared with the buffered key path.
+     pub fn handle_paste(&mut self, pasted: String) -> bool {
++        self.clear_tab_prediction();
+         self.flush_pending_paste_burst();
+         if self.draft.textarea.keymap_context() == crate::keymap::KeymapContext::VimNormal {
+             self.cancel_vim_count();
+--- a/codex-rs/tui/src/chatwidget/tests/composer_submission.rs
++++ b/codex-rs/tui/src/chatwidget/tests/composer_submission.rs
+@@ -13,6 +13,24 @@
+ use codex_protocol::permissions::NetworkSandboxPolicy;
+ use pretty_assertions::assert_eq;
+ use std::collections::VecDeque;
++
++#[tokio::test]
++async fn parking_a_thread_cancels_its_prediction_and_rejects_late_text() {
++    let (mut chat, mut events, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
++    let thread_id = ThreadId::new();
++    chat.thread_id = Some(thread_id);
++    chat.bottom_pane.start_tab_prediction(thread_id, "turn".into());
++    let (id, cancel) = std::iter::from_fn(|| events.try_recv().ok())
++        .find_map(|event| match event {
++            AppEvent::StartTabPrediction { id, cancel, .. } => Some((id, cancel)),
++            _ => None,
++        })
++        .expect("missing sample request");
++    chat.leave_focus(crate::backend_id::BackendId::new().thread(thread_id));
++    assert!(cancel.is_cancelled());
++    chat.view_id().set_parked_key(None);
++    assert!(!chat.bottom_pane.finish_tab_prediction(id, Some("stale".into())));
++}
+
+ #[tokio::test]
+ async fn cloud_recovery_fills_an_earlier_gap_without_replacing_the_active_copy() {

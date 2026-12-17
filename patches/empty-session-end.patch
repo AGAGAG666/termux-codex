@@ -1,0 +1,91 @@
+--- a/codex-rs/core/src/hook_runtime.rs
++++ b/codex-rs/core/src/hook_runtime.rs
+@@ -553,16 +553,25 @@
+         return;
+     }
+
++    // Flush real pending history without creating a metadata-only transcript for SessionEnd.
++    if let Err(err) = sess.flush_rollout().await {
++        tracing::warn!("failed to flush transcript before SessionEnd hook: {err}");
++    }
++    let transcript_path = match sess.current_rollout_path().await {
++        Ok(Some(path)) => codex_rollout::existing_rollout_path(&path).await,
++        Ok(None) => None,
++        Err(err) => {
++            tracing::warn!("failed to locate transcript for SessionEnd hook: {err}");
++            None
++        }
++    };
+     let request = codex_hooks::SessionEndRequest {
+         session_id: sess.session_id().into(),
+         turn_id: turn_context.sub_id.clone(),
+         #[allow(deprecated)]
+         cwd: turn_context.cwd.clone(),
+-        transcript_path: sess.hook_transcript_path().await,
++        transcript_path,
+     };
+-    if let Err(err) = sess.flush_rollout().await {
+-        tracing::warn!("failed to flush transcript before SessionEnd hook: {err}");
+-    }
+     emit_hook_started_events(sess, &turn_context, preview_runs).await;
+
+     let outcome = hooks.run_session_end(request).await;
+--- a/codex-rs/app-server/tests/suite/v2/session_end.rs
++++ b/codex-rs/app-server/tests/suite/v2/session_end.rs
+@@ -44,7 +44,7 @@
+         .with_codex_home(codex_home.path())
+         .build_initialized_with_timeout(READ_TIMEOUT)
+         .await?;
+-    let thread_id = start_thread(&mut app_server).await?;
++    let (thread_id, _) = start_thread(&mut app_server).await?;
+
+     let turn_id = app_server
+         .send_turn_start_request(TurnStartParams {
+@@ -115,8 +115,8 @@
+         .with_codex_home(codex_home.path())
+         .build_initialized_with_timeout(READ_TIMEOUT)
+         .await?;
+-    let first = start_thread(&mut app_server).await?;
+-    let second = start_thread(&mut app_server).await?;
++    let (first, first_path) = start_thread(&mut app_server).await?;
++    let (second, second_path) = start_thread(&mut app_server).await?;
+
+     let status = match shutdown {
+         Shutdown::Eof => timeout(READ_TIMEOUT, app_server.shutdown_gracefully()).await??,
+@@ -127,7 +127,14 @@
+     };
+     assert!(status.success(), "app-server did not exit successfully");
+
+-    let mut actual = read_hook_log(&log_path)?
++    assert!(!first_path.exists());
++    assert!(!second_path.exists());
++    let payloads = read_hook_log(&log_path)?;
++    for payload in &payloads {
++        assert!(payload["transcript_path"].is_null());
++        assert_eq!(payload["transcript_exists"], false);
++    }
++    let mut actual = payloads
+         .into_iter()
+         .map(|payload| {
+             (
+@@ -149,7 +156,7 @@
+     Ok(())
+ }
+
+-async fn start_thread(app_server: &mut TestAppServer) -> Result<String> {
++async fn start_thread(app_server: &mut TestAppServer) -> Result<(String, std::path::PathBuf)> {
+     let request_id = app_server
+         .send_thread_start_request(ThreadStartParams {
+             model: Some("mock-model".to_string()),
+@@ -162,7 +169,10 @@
+         .await?;
+     let response: ThreadStartResponse =
+         timeout(READ_TIMEOUT, app_server.read_response(request_id)).await??;
+-    Ok(response.thread.id)
++    Ok((
++        response.thread.id,
++        response.thread.path.expect("persistent thread path"),
++    ))
+ }
+
+ fn write_config_and_hook(codex_home: &Path, server_uri: &str) -> Result<std::path::PathBuf> {
