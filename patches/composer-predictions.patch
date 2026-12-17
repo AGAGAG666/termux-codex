@@ -309,7 +309,7 @@
              let text = if self.draft.input_enabled {
 -                self.placeholder_text.as_str().to_string()
 +                match &self.tab_prediction {
-+                    Some(TabPrediction::Ready(text)) if self.can_predict() => format!("Tab ↹  {text}"),
++                    Some(TabPrediction::Ready(text)) if self.can_predict() => format!("{text}  Tab ↹"),
 +                    _ => self.placeholder_text.clone(),
 +                }
              } else {
