@@ -1,10 +1,10 @@
 {
   "codex": "0.178.0",
   "termux": "4321f1ad00f782a3b5f035c89f5dd28663e89529",
-  "patch_sha256": "64fa8e8630917bfbc74d8d40c9b1d1d901e31b9dbfc47ca3bde41db9c3dce126",
-  "serial": 6,
+  "patch_sha256": "f9e464a416e9b94aacdef2b14e02156db62e2afacb1f31ec273b41acc4389d7c",
+  "serial": 7,
   "source": "https://codeload.github.com/openai/codex/tar.gz/refs/tags/rust-v0.178.0",
   "sha256": "44a68c4466567396139c47c29b8e7f254f19eaf442e989246f3d06396720410a",
-  "package": "0.178.0-1.localhistory6",
-  "package_sha256": "5e057a663d5260f4d1ce0515ae1de3925ed6221e9a66a283675c8f8d54827aaf"
+  "package": "0.178.0-1.localhistory7",
+  "package_sha256": "7c21652611c6f22192f625545b20b62b0219f6276ec14d2215acb498d02fe175"
 }
