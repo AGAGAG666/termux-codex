@@ -1,0 +1,2259 @@
+--- a/codex-rs/app-server/src/in_process.rs
++++ b/codex-rs/app-server/src/in_process.rs
+@@ -555,6 +555,13 @@
+         args.enable_codex_api_key_env,
+     )
+     .await?;
++    if args
++        .config
++        .features
++        .enabled(codex_features::Feature::ChatgptAccountSwitching)
++    {
++        auth_manager.saved_account_policy().set_enabled(true);
++    }
+     let channel_capacity = args.channel_capacity.max(1);
+     let installation_id = resolve_installation_id(&args.config.codex_home).await?;
+     let runtime_auth_slot = args
+--- a/codex-rs/app-server/src/message_processor.rs
++++ b/codex-rs/app-server/src/message_processor.rs
+@@ -2062,6 +2062,21 @@
+                     .await
+                     .map(|response| Some(response.into()))
+             }
++            ClientRequest::AddChatgptAccount { params, .. } => self
++                .account_processor
++                .add_chatgpt_account(params)
++                .await
++                .map(|response| Some(ClientResponsePayload::AddChatgptAccount(response))),
++            ClientRequest::AccountSessionsLogout { params, .. } => self
++                .account_processor
++                .logout_saved_account(params, &self.thread_processor, &self.turn_admission)
++                .await
++                .map(|response| Some(ClientResponsePayload::AccountSessionsLogout(response))),
++            ClientRequest::AccountSessionsRemove { params, .. } => self
++                .account_processor
++                .remove_saved_account(&params.session_id)
++                .await
++                .map(|response| Some(ClientResponsePayload::AccountSessionsRemove(response))),
+             ClientRequest::AccountSessionsAdd { params, .. } => self
+                 .account_processor
+                 .add_account_session(params)
+--- a/codex-rs/app-server/src/request_processors/account_processor/workspace_switching.rs
++++ b/codex-rs/app-server/src/request_processors/account_processor/workspace_switching.rs
+@@ -150,7 +150,7 @@
+             });
+         }
+         AccountSessionsResponse {
+-            supports_chatgpt_account_switching: false,
++            supports_chatgpt_account_switching: self.auth_manager.supports_saved_accounts(),
+             active_session_id,
+             sessions,
+         }
+@@ -168,32 +168,128 @@
+                     "Use accountSession/switch after adding an account",
+                 ));
+             }
+-            if self.active_login.lock().await.is_some() {
+-                return Err(invalid_request(
+-                    "Finish or cancel the current sign-in before adding an account",
+-                ));
+-            }
+-            self.auth_manager
+-                .auth()
+-                .await
+-                .ok_or_else(|| invalid_request("Authentication is unavailable"))?;
+-            let login = self
+-                .auth_manager
+-                .add_account_login(std::sync::Arc::new(self.clone()))
+-                .await
+-                .map_err(|err| invalid_request(err.to_string()))?;
+-            self.authorize_cross_account_source(login.source_auth())
+-                .await?;
+-            let mut opts = self
+-                .login_chatgpt_common(
+-                    /*codex_streamlined_login*/ true,
+-                    LoginSuccessPage::default(),
+-                )
+-                .await?;
+-            opts.add_account_login = Some(login);
++            let opts = self.prepare_added_login().await?;
+             let (login_id, auth_url) = self.start_browser_login(opts, /*pause*/ None).await?;
+             Ok(AccountSessionsAddResponse { login_id, auth_url })
+         })
++    }
++
++    async fn prepare_added_login(&self) -> Result<LoginServerOptions, JSONRPCErrorError> {
++        if self.active_login.lock().await.is_some() {
++            return Err(invalid_request(
++                "Finish or cancel the current sign-in before adding an account",
++            ));
++        }
++        self.auth_manager
++            .auth()
++            .await
++            .ok_or_else(|| invalid_request("Authentication is unavailable"))?;
++        let login = self
++            .auth_manager
++            .add_account_login(std::sync::Arc::new(self.clone()))
++            .await
++            .map_err(|err| invalid_request(err.to_string()))?;
++        self.authorize_cross_account_source(login.source_auth())
++            .await?;
++        let mut opts = self
++            .login_chatgpt_common(
++                /*codex_streamlined_login*/ true,
++                LoginSuccessPage::default(),
++            )
++            .await?;
++        opts.add_account_login = Some(login);
++        Ok(opts)
++    }
++
++    pub(crate) fn add_chatgpt_account(
++        &self,
++        params: LoginAccountParams,
++    ) -> BoxFuture<'_, Result<LoginAccountResponse, JSONRPCErrorError>> {
++        Box::pin(async move {
++            match params {
++                LoginAccountParams::Chatgpt { .. } => {
++                    let added = self
++                        .add_account_session(AccountSessionsAddParams {
++                            switch_to_added_account: false,
++                        })
++                        .await?;
++                    Ok(LoginAccountResponse::Chatgpt {
++                        login_id: added.login_id,
++                        auth_url: added.auth_url,
++                    })
++                }
++                LoginAccountParams::ChatgptDeviceCode => {
++                    let opts = self.prepare_added_login().await?;
++                    self.start_device_code_login(opts).await
++                }
++                _ => Err(invalid_request("Only ChatGPT sign-in is available here")),
++            }
++        })
++    }
++
++    pub(crate) async fn logout_saved_account(
++        &self,
++        params: codex_app_server_protocol::AccountSessionsLogoutParams,
++        threads: &crate::request_processors::ThreadRequestProcessor,
++        admission: &crate::turn_admission::TurnAdmission,
++    ) -> Result<LogoutAccountResponse, JSONRPCErrorError> {
++        if self.active_login.lock().await.is_some() {
++            return Err(invalid_request(
++                "Finish or cancel the current sign-in first",
++            ));
++        }
++        let target = self
++            .auth_manager
++            .saved_auth_for_logout(&params.session_id)
++            .await
++            .map_err(|err| invalid_request(err.to_string()))?;
++        let config = self
++            .config_manager
++            .load_account_logout_config(&self.auth_manager, Some(target.clone()), &self.config)
++            .await;
++        let guard = match enterprise_logout_key(Some(&target), config.as_ref().ok()) {
++            Some(key) => key.lock().await,
++            None => Ok(None),
++        };
++        let _pause = if params.last_account {
++            let pause = admission.pause().await?;
++            threads.ensure_idle_for_account_switch().await?;
++            Some(pause)
++        } else {
++            None
++        };
++        self.auth_manager
++            .logout_saved_account(&target, params.last_account)
++            .await
++            .map_err(|err| invalid_request(err.to_string()))?;
++        let _ = clear_enterprise_authorization(guard);
++        if params.last_account {
++            self.thread_manager
++                .invalidate_mcp_runtimes_for(McpRefreshReason::AccountLoggedOut)
++                .await;
++            clear_account_configuration(&self.config_manager, &self.config).await?;
++            self.model_catalog.invalidate().await;
++            *self.workspace_routing.lock().await = None;
++        }
++        Ok(LogoutAccountResponse {})
++    }
++
++    pub(crate) async fn remove_saved_account(
++        &self,
++        session_id: &str,
++    ) -> Result<AccountSessionsResponse, JSONRPCErrorError> {
++        if self.active_login.lock().await.is_some() {
++            return Err(invalid_request(
++                "Finish or cancel the current sign-in first",
++            ));
++        }
++        self.auth_manager
++            .remove_saved_account(session_id)
++            .map_err(|e| invalid_request(e.to_string()))?;
++        self.list_account_sessions(AccountSessionsListParams {
++            refresh_workspace_metadata: false,
++        })
++        .await
+     }
+
+     async fn authorize_cross_account_source(
+@@ -266,6 +362,32 @@
+                 "Finish or cancel the current login before switching workspaces",
+             ));
+         }
++        if self.auth_manager.supports_saved_accounts()
++            && let Some(source) = self.auth_manager.auth().await
++            && let Some(source_id) = source.managed_account_session_id()
++            && source_id != params.session_id
++        {
++            if source.is_fedramp_account() {
++                return Err(invalid_request(
++                    "Account switching is unavailable in government workspaces",
++                ));
++            }
++            let prepared = self
++                .auth_manager
++                .prepare_saved_account_switch(&params.session_id, &params.account_id, self)
++                .await
++                .map_err(|error| invalid_request(error.to_string()))?;
++            let _pause = admission.pause().await?;
++            threads.ensure_idle_for_account_switch().await?;
++            self.ensure_active_session(&source_id, source.get_account_id().as_deref())?;
++            threads.unload_for_workspace_switch().await?;
++            let switched = self
++                .auth_manager
++                .switch_saved_account(prepared)
++                .await
++                .map_err(|error| invalid_request(error.to_string()))?;
++            return self.finish_account_switch(&params, switched).await;
++        }
+         self.auth_manager
+             .validate_workspace_switch(&params.session_id, &params.account_id)
+             .map_err(|error| invalid_request(error.to_string()))?;
+@@ -325,6 +447,14 @@
+             .switch_workspace(&params.session_id, &params.account_id)
+             .await
+             .map_err(|error| invalid_request(error.to_string()))?;
++        self.finish_account_switch(&params, switched).await
++    }
++
++    async fn finish_account_switch(
++        &self,
++        params: &AccountSessionsSwitchParams,
++        switched: codex_login::auth::WorkspaceSwitch,
++    ) -> Result<AccountSessionsSwitchResponse, JSONRPCErrorError> {
+         let auth_changes = self.auth_manager.auth_change_state_receiver();
+         let owner_generation = auth_changes.borrow().owner_generation;
+         self.reload_workspace_config().await;
+--- a/codex-rs/app-server/src/request_processors/account_processor.rs
++++ b/codex-rs/app-server/src/request_processors/account_processor.rs
+@@ -58,6 +58,7 @@
+         login_id: Uuid,
+     },
+     DeviceCode {
++        add_login: Option<codex_login::AddAccountLogin>,
+         cancel: CancellationToken,
+         login_id: Uuid,
+     },
+@@ -77,7 +78,14 @@
+             ActiveLogin::Browser {
+                 shutdown_handle, ..
+             } => shutdown_handle.shutdown(),
+-            ActiveLogin::DeviceCode { cancel, .. } => cancel.cancel(),
++            ActiveLogin::DeviceCode {
++                cancel, add_login, ..
++            } => {
++                if let Some(login) = add_login {
++                    login.cancel();
++                }
++                cancel.cancel();
++            }
+         }
+     }
+ }
+@@ -811,6 +819,13 @@
+                 LoginSuccessPage::default(),
+             )
+             .await?;
++        self.start_device_code_login(opts).await
++    }
++
++    async fn start_device_code_login(
++        &self,
++        opts: LoginServerOptions,
++    ) -> Result<LoginAccountResponse, JSONRPCErrorError> {
+         let device_code = request_device_code(&opts)
+             .await
+             .map_err(Self::login_chatgpt_device_code_start_error)?;
+@@ -823,6 +838,7 @@
+                 drop(existing);
+             }
+             *guard = Some(ActiveLogin::DeviceCode {
++                add_login: opts.add_account_login.clone(),
+                 cancel: cancel.clone(),
+                 login_id,
+             });
+@@ -1043,7 +1059,17 @@
+         mut payload_v2: AccountLoginCompletedNotification,
+     ) {
+         if payload_v2.success {
++            let previous = self.auth_manager.auth_cached();
+             self.auth_manager.reload().await;
++            if !matches!(previous, Some(CodexAuth::Chatgpt(_)))
++                && self
++                    .load_latest_config()
++                    .await
++                    .features
++                    .enabled(codex_features::Feature::ChatgptAccountSwitching)
++            {
++                self.auth_manager.saved_account_policy().set_enabled(true);
++            }
+             let auth_changes = self.auth_manager.auth_change_state_receiver();
+             let owner_generation = auth_changes.borrow().owner_generation;
+             self.thread_manager
+--- a/codex-rs/app-server/src/request_processors/thread_processor/workspace_switching.rs
++++ b/codex-rs/app-server/src/request_processors/thread_processor/workspace_switching.rs
+@@ -4,6 +4,19 @@
+ use super::*;
+
+ impl ThreadRequestProcessor {
++    pub(crate) async fn ensure_idle_for_account_switch(&self) -> Result<(), JSONRPCErrorError> {
++        for id in self.thread_manager.list_thread_ids().await {
++            if let Ok(thread) = self.thread_manager.get_thread(id).await
++                && matches!(thread.agent_status().await, AgentStatus::Running)
++            {
++                return Err(invalid_request(
++                    "Finish running tasks before switching accounts",
++                ));
++            }
++        }
++        Ok(())
++    }
++
+     pub(crate) async fn unload_for_workspace_switch(&self) -> Result<(), JSONRPCErrorError> {
+         let report = self
+             .thread_manager
+--- a/codex-rs/app-server/tests/suite/v2/account_workspace_switching.rs
++++ b/codex-rs/app-server/tests/suite/v2/account_workspace_switching.rs
+@@ -637,12 +637,17 @@
+         .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+         .mount(&backend)
+         .await;
+-    Mock::given(path("/oauth/revoke"))
+-        .and(method("POST"))
+-        .respond_with(ResponseTemplate::new(200))
+-        .expect(0)
+-        .mount(&backend)
+-        .await;
++    for token in ["refresh-token", "second-refresh"] {
++        Mock::given(path("/oauth/revoke"))
++            .and(method("POST"))
++            .and(wiremock::matchers::body_partial_json(
++                json!({"token":token}),
++            ))
++            .respond_with(ResponseTemplate::new(200))
++            .expect(1)
++            .mount(&backend)
++            .await;
++    }
+     let revoke = format!("{}/oauth/revoke", backend.uri());
+     let issuer = backend.uri();
+     let mut app = TestAppServer::builder()
+@@ -657,6 +662,7 @@
+         ])
+         .build_initialized()
+         .await?;
++    set_saved_accounts(&mut app, /*enabled*/ false).await?;
+     // A disabled switcher can still list the active login while storage is unavailable.
+     let auth_path = home.path().join("auth.json");
+     let backup = home.path().join("auth.backup");
+@@ -789,7 +795,7 @@
+         .await?;
+     let _: CancelLoginAccountResponse = app.read_response(cancel).await?;
+     let listing = list_sessions(&mut app, /*refresh*/ true).await?;
+-    assert!(!listing.supports_chatgpt_account_switching);
++    assert!(listing.supports_chatgpt_account_switching);
+     assert_eq!(listing.sessions.len(), 2);
+     let session = |user| {
+         listing
+@@ -805,22 +811,40 @@
+         .session_id;
+     assert_eq!(listing.active_session_id.as_ref(), Some(first));
+     let id = app
+-        .send_request("accountSession/add", Some(json!({})))
+-        .await?;
+-    let error = app
+-        .read_stream_until_error_message(RequestId::Integer(id))
+-        .await?;
+-    assert!(error.error.message.contains("two accounts"));
+-    let id = app
+         .send_request(
+             "accountSession/switch",
+             Some(json!({"sessionId":second, "accountId":WORKSPACE_ID_INITIAL})),
+         )
+         .await?;
++    let switched: AccountSessionsResponse = app.read_response(id).await?;
++    assert_eq!(switched.active_session_id.as_ref(), Some(second));
++    assert_eq!(switched.sessions.len(), 2);
++    let stale = app
++        .send_request(
++            "accountSession/logout",
++            Some(json!({"sessionId":second,"lastAccount":true})),
++        )
++        .await?;
+     let error = app
+-        .read_stream_until_error_message(RequestId::Integer(id))
++        .read_stream_until_error_message(RequestId::Integer(stale))
+         .await?;
+     assert_eq!(error.error.code, -32600);
++    assert_eq!(list_sessions(&mut app, false).await?.sessions.len(), 2);
++    let id = app
++        .send_request("accountSession/logout", Some(json!({"sessionId":first})))
++        .await?;
++    let _: codex_app_server_protocol::LogoutAccountResponse = app.read_response(id).await?;
++    let remaining = list_sessions(&mut app, false).await?;
++    assert_eq!(remaining.active_session_id.as_ref(), Some(second));
++    assert_eq!(remaining.sessions.len(), 1);
++    let id = app
++        .send_request(
++            "accountSession/logout",
++            Some(json!({"sessionId":second,"lastAccount":true})),
++        )
++        .await?;
++    let _: codex_app_server_protocol::LogoutAccountResponse = app.read_response(id).await?;
++    assert!(load_file_auth(home.path())?.is_none());
+     Ok(())
+ }
+
+--- a/codex-rs/app-server-protocol/src/protocol/common.rs
++++ b/codex-rs/app-server-protocol/src/protocol/common.rs
+@@ -1503,6 +1503,27 @@
+         response: v2::CancelLoginAccountResponse,
+     },
+
++    #[experimental("accountSession/addChatgpt")]
++    AddChatgptAccount => "accountSession/addChatgpt" {
++        params: v2::LoginAccountParams,
++        serialization: global("account-auth"),
++        manual_payload_conversion: manual,
++        response: v2::LoginAccountResponse,
++    },
++    #[experimental("accountSession/logout")]
++    AccountSessionsLogout => "accountSession/logout" {
++        params: v2::AccountSessionsLogoutParams,
++        serialization: global("account-auth"),
++        manual_payload_conversion: manual,
++        response: v2::LogoutAccountResponse,
++    },
++    #[experimental("accountSession/remove")]
++    AccountSessionsRemove => "accountSession/remove" {
++        params: v2::AccountSessionsLogoutParams,
++        serialization: global("account-auth"),
++        manual_payload_conversion: manual,
++        response: v2::AccountSessionsResponse,
++    },
+     #[experimental("accountSession/add")]
+     AccountSessionsAdd => "accountSession/add" {
+         params: v2::AccountSessionsAddParams,
+--- a/codex-rs/app-server-protocol/src/protocol/v2/account.rs
++++ b/codex-rs/app-server-protocol/src/protocol/v2/account.rs
+@@ -241,6 +241,8 @@
+ #[ts(export_to = "v2/")]
+ pub struct AccountSessionsLogoutParams {
+     pub session_id: String,
++    #[serde(default)]
++    pub last_account: bool,
+ }
+
+ #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+--- a/codex-rs/cli/src/main.rs
++++ b/codex-rs/cli/src/main.rs
+@@ -764,6 +764,30 @@
+         ExitReason::Fatal(message) => {
+             eprintln!("ERROR: {message}");
+             true
++        }
++        ExitReason::AccountSwitched => {
++            for warning in &exit_info.archive_warnings {
++                eprintln!("{warning}");
++            }
++            // Start with fresh account-scoped services. Never replay launch prompts or attachments.
++            let mut command = std::process::Command::new(std::env::current_exe()?);
++            command.arg("--no-daemon");
++            if let Some(hint) = exit_info.resume_hint {
++                command.arg("resume").arg(hint.thread_id.to_string());
++            }
++            #[cfg(unix)]
++            {
++                use std::os::unix::process::CommandExt;
++                return Err(command.exec().into());
++            }
++            #[cfg(not(unix))]
++            {
++                anyhow::ensure!(
++                    command.status()?.success(),
++                    "Codex could not reopen the session"
++                );
++                return Ok(());
++            }
+         }
+         ExitReason::UserRequested | ExitReason::TurnInterrupted => false,
+     };
+--- a/codex-rs/features/src/lib.rs
++++ b/codex-rs/features/src/lib.rs
+@@ -1346,8 +1346,8 @@
+     FeatureSpec {
+         id: Feature::ChatgptAccountSwitching,
+         key: "chatgpt_account_switching",
+-        stage: Stage::UnderDevelopment,
+-        default_enabled: false,
++        stage: Stage::Stable,
++        default_enabled: true,
+     },
+     FeatureSpec {
+         id: Feature::SecretAuthStorage,
+--- a/codex-rs/login/src/auth/manager/saved_accounts.rs
++++ b/codex-rs/login/src/auth/manager/saved_accounts.rs
+@@ -99,6 +99,11 @@
+ }
+
+ impl AddAccountLogin {
++    /// Returns false once a login callback has claimed the commit.
++    pub fn cancel(&self) -> bool {
++        self.accepts_callback.swap(false, Ordering::AcqRel)
++    }
++
+     pub fn source_auth(&self) -> &CodexAuth {
+         &self.source.auth
+     }
+@@ -206,11 +211,10 @@
+         &self,
+         memberships: Arc<dyn SavedAccountWorkspaceLoader>,
+     ) -> io::Result<AddAccountLogin> {
+-        let (storage, doc, source) = self.begin_account_change().await?;
++        let (storage, _, source) = self.begin_account_change().await?;
+         if !storage.saved_accounts_enabled() {
+             return Err(io::Error::other("Saved accounts are disabled"));
+         }
+-        doc.can_add()?;
+         Ok(AddAccountLogin {
+             accepts_callback: Arc::new(AtomicBool::new(true)),
+             source,
+@@ -219,8 +223,72 @@
+         })
+     }
+
++    pub async fn saved_auth_for_logout(&self, session_id: &str) -> io::Result<CodexAuth> {
++        self.ensure_logout_allowed()?;
++        let (_, doc) = self.saved_document()?;
++        self.auth_for_saved_credential(doc.login(session_id)?.auth.clone())
++            .await
++    }
++
++    pub async fn logout_saved_account(
++        &self,
++        target: &CodexAuth,
++        last_account: bool,
++    ) -> io::Result<()> {
++        let removed = {
++            let _refresh = self
++                .refresh_lock
++                .acquire()
++                .await
++                .map_err(io::Error::other)?;
++            let (storage, cached) = self.selected_login()?;
++            let source = cached.managed_session_id().ok_or_else(missing_login)?;
++            let expected = target.get_current_token_data().ok_or_else(missing_login)?;
++            let session = expected.managed_session_id().ok_or_else(missing_login)?;
++            let mut removed = None;
++            storage.edit_sessions(&mut |document| {
++                let doc = document.as_ref().ok_or_else(missing_login)?;
++                doc.check_source(source)?;
++                let tokens = doc
++                    .login(session)?
++                    .auth
++                    .tokens
++                    .as_ref()
++                    .ok_or_else(missing_login)?;
++                if !same_account_grant(&expected, tokens) {
++                    return Err(io::Error::other("The selected login changed"));
++                }
++                removed = Some(AuthDocument::take_for_logout(
++                    document,
++                    session,
++                    last_account,
++                )?);
++                Ok(())
++            })?;
++            removed.ok_or_else(missing_login)?
++        };
++        if last_account {
++            self.invalidate_pending_auth_reads();
++            self.reload().await;
++        }
++        revoke_removed_grants(&[removed], &self.auth_route_config).await;
++        Ok(())
++    }
++
++    /// Forget a parked login locally. An active login must be switched away from first.
++    pub fn remove_saved_account(&self, session_id: &str) -> io::Result<()> {
++        let (storage, cached) = self.selected_login()?;
++        let source = cached.managed_session_id().ok_or_else(missing_login)?;
++        storage.edit_sessions(&mut |document| {
++            let doc = document.as_mut().ok_or_else(missing_login)?;
++            doc.check_source(source)?;
++            AuthDocument::take_for_logout(document, session_id, false)?;
++            Ok(())
++        })
++    }
++
+     // Callers hold refresh_lock and select a persisted inactive credential.
+-    async fn refresh_inactive_credential(
++    pub(super) async fn refresh_inactive_credential(
+         &self,
+         storage: &CommittedStorage,
+         original: &AuthDotJson,
+@@ -241,7 +309,10 @@
+         self.auth_for_saved_credential(updated).await
+     }
+
+-    async fn auth_for_saved_credential(&self, credential: AuthDotJson) -> io::Result<CodexAuth> {
++    pub(super) async fn auth_for_saved_credential(
++        &self,
++        credential: AuthDotJson,
++    ) -> io::Result<CodexAuth> {
+         CodexAuth::from_auth_dot_json(
+             &self.codex_home,
+             credential,
+--- a/codex-rs/login/src/auth/manager/workspace_switching.rs
++++ b/codex-rs/login/src/auth/manager/workspace_switching.rs
+@@ -3,6 +3,7 @@
+
+ use super::*;
+ use crate::auth::storage::AuthDocument;
++use crate::auth::storage::missing_login;
+ use codex_http_client::ClientRouteClass;
+ use codex_http_client::RouteAwareClientPool;
+ use serde_json::json;
+@@ -11,6 +12,14 @@
+ #[derive(Deserialize)]
+ struct WorkspaceTokenResponse {
+     access_token: String,
++}
++
++/// A validated destination. The swap still checks the latest persisted grants.
++pub struct PreparedAccountSwitch {
++    storage: Arc<CommittedStorage>,
++    previous: AuthDotJson,
++    target: CodexAuth,
++    workspaces: Vec<SavedWorkspace>,
+ }
+
+ /// Allows the caller to restore credentials if target workspace validation fails.
+@@ -150,6 +159,155 @@
+             ));
+         }
+         Ok(())
++    }
++
++    /// Select an existing managed login, restricted to its already-selected workspace.
++    pub async fn prepare_saved_account_switch(
++        &self,
++        session_id: &str,
++        workspace_id: &str,
++        memberships: &dyn SavedAccountWorkspaceLoader,
++    ) -> io::Result<PreparedAccountSwitch> {
++        ensure_auth_workspace_allowed(
++            self.effective_chatgpt_workspaces().as_deref(),
++            workspace_id,
++        )?;
++        let (storage, previous, target) = {
++            let _guard = self
++                .refresh_lock
++                .acquire()
++                .await
++                .map_err(io::Error::other)?;
++            let (storage, doc) = self.saved_document()?;
++            let saved = doc
++                .other_sessions
++                .iter()
++                .find(|login| login.id() == Some(session_id))
++                .ok_or_else(missing_login)?;
++            let tokens = saved.auth.tokens.as_ref().ok_or_else(missing_login)?;
++            if tokens.account_id.as_deref() != Some(workspace_id) {
++                return Err(io::Error::other("The saved workspace changed"));
++            }
++            let target = self
++                .refresh_inactive_credential(&storage, &saved.auth)
++                .await?;
++            if target.is_fedramp_account()
++                || target.managed_account_session_id().as_deref() != Some(session_id)
++                || target.get_chatgpt_user_id() != tokens.id_token.chatgpt_user_id
++                || target.get_account_id().as_deref() != Some(workspace_id)
++            {
++                return Err(io::Error::new(
++                    io::ErrorKind::PermissionDenied,
++                    "Cannot switch to this login or workspace",
++                ));
++            }
++            (storage, doc.active.auth, target)
++        };
++        // The workspace policy loader may itself refresh the source login.
++        let workspaces = memberships.load(&target.get_token()?, workspace_id).await?;
++        Ok(PreparedAccountSwitch {
++            storage,
++            previous,
++            target,
++            workspaces,
++        })
++    }
++
++    pub async fn switch_saved_account(
++        &self,
++        prepared: PreparedAccountSwitch,
++    ) -> io::Result<WorkspaceSwitch> {
++        let _guard = self
++            .refresh_lock
++            .acquire()
++            .await
++            .map_err(io::Error::other)?;
++        self.commit_saved_account(
++            prepared.storage,
++            &prepared.previous,
++            prepared.target,
++            Some(prepared.workspaces),
++        )
++    }
++
++    /// Exchange positions in the latest document, without restoring a stale grant on rollback.
++    fn commit_saved_account(
++        &self,
++        storage: Arc<CommittedStorage>,
++        expected: &AuthDotJson,
++        target: CodexAuth,
++        workspaces: Option<Vec<SavedWorkspace>>,
++    ) -> io::Result<WorkspaceSwitch> {
++        let selected = target.get_current_auth_json().ok_or_else(missing_login)?;
++        let source = expected.tokens.as_ref().ok_or_else(missing_login)?;
++        let external = self
++            .external_auth
++            .read()
++            .map_err(|_| io::Error::other("Auth provider unavailable"))?;
++        if external.is_some() {
++            return Err(io::Error::other("Account switching requires managed login"));
++        }
++        let mut cache = self
++            .inner
++            .write()
++            .map_err(|_| io::Error::other("Credential cache unavailable"))?;
++        if cache
++            .auth
++            .as_ref()
++            .and_then(CodexAuth::managed_account_session_id)
++            .as_deref()
++            != source.managed_session_id()
++        {
++            return Err(io::Error::new(
++                io::ErrorKind::Interrupted,
++                "The active account changed",
++            ));
++        }
++        if workspaces.is_some() {
++            validate_auth_restrictions(
++                Some(&self.allowed_login_methods()),
++                self.effective_chatgpt_workspaces().as_deref(),
++                &target,
++            )
++            .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
++        }
++        let mut result = None;
++        storage.edit_sessions(&mut |document| {
++            let doc = document.as_mut().ok_or_else(missing_login)?;
++            let current = doc.active.auth.tokens.as_ref().ok_or_else(missing_login)?;
++            if !same_account_grant(source, current) {
++                return Err(io::Error::new(
++                    io::ErrorKind::Interrupted,
++                    "The active account changed",
++                ));
++            }
++            let other = doc
++                .other_sessions
++                .iter_mut()
++                .find(|login| login.auth == selected)
++                .ok_or_else(missing_login)?;
++            let previous = doc.active.auth.clone();
++            std::mem::swap(&mut doc.active, other);
++            if let Some(workspaces) = &workspaces {
++                doc.active.session = Some(SavedSessionMetadata {
++                    last_used_at: Utc::now(),
++                    workspaces: workspaces.clone(),
++                });
++            }
++            result = Some((previous, doc.accounts()?));
++            Ok(())
++        })?;
++        let (previous, accounts) = result.ok_or_else(missing_login)?;
++        self.set_cached_auth_locked(&mut cache, Some(target));
++        // A user change clears the previous owner's feature assignments. Both
++        // accounts passed the switch policy, so retain the local opt-in.
++        cache.saved_accounts.set_enabled(true);
++        Ok(WorkspaceSwitch {
++            accounts,
++            storage,
++            previous,
++            selected,
++        })
+     }
+
+     /// Exchanges the current session into another workspace without exporting credentials.
+@@ -238,24 +396,43 @@
+             .acquire()
+             .await
+             .map_err(io::Error::other)?;
+-        if self.has_external_auth()
+-            || switched.storage.load_account_grant()?.as_ref() != Some(&switched.selected)
+-        {
+-            return Err(io::Error::new(
+-                io::ErrorKind::Interrupted,
+-                "Account credentials changed",
+-            ));
+-        }
++        let previous = switched
++            .previous
++            .tokens
++            .as_ref()
++            .ok_or_else(missing_login)?;
+         let selected = switched
+             .selected
+             .tokens
+             .as_ref()
+-            .ok_or_else(|| io::Error::other("Missing selected credentials"))?;
+-        let previous_workspace = switched
+-            .previous
+-            .tokens
+-            .as_ref()
+-            .and_then(|tokens| tokens.account_id.as_deref())
++            .ok_or_else(missing_login)?;
++        if previous.managed_session_id() != selected.managed_session_id() {
++            let (storage, doc) = self.saved_document()?;
++            let original = doc.login(previous.managed_session_id().ok_or_else(missing_login)?)?;
++            let tokens = original.auth.tokens.as_ref().ok_or_else(missing_login)?;
++            if !same_account_grant(previous, tokens) {
++                return Err(io::Error::new(
++                    io::ErrorKind::Interrupted,
++                    "The saved login changed",
++                ));
++            }
++            let target = self
++                .auth_for_saved_credential(original.auth.clone())
++                .await?;
++            self.commit_saved_account(storage, &switched.selected, target, None)?;
++            return Ok(());
++        }
++        if self.has_external_auth()
++            || switched.storage.load_account_grant()?.as_ref() != Some(&switched.selected)
++        {
++            return Err(io::Error::new(
++                io::ErrorKind::Interrupted,
++                "Account credentials changed",
++            ));
++        }
++        let previous_workspace = previous
++            .account_id
++            .as_deref()
+             .ok_or_else(|| io::Error::other("Missing previous workspace"))?;
+         let user = selected
+             .id_token
+--- a/codex-rs/login/src/auth/manager/workspace_switching_tests.rs
++++ b/codex-rs/login/src/auth/manager/workspace_switching_tests.rs
+@@ -508,3 +508,66 @@
+     assert!(persisted.other_sessions.is_empty());
+     Ok(())
+ }
++
++struct RestrictedMembership;
++
++impl SavedAccountWorkspaceLoader for RestrictedMembership {
++    fn load<'a>(&'a self, _: &'a str, _: &'a str) -> ExternalAuthFuture<'a, Vec<SavedWorkspace>> {
++        Box::pin(async { Err(io::ErrorKind::PermissionDenied.into()) })
++    }
++}
++
++#[tokio::test]
++#[serial(codex_auth_env)]
++async fn saved_account_switch_and_rollback_preserve_independent_logins() -> anyhow::Result<()> {
++    let backend = MockServer::start().await;
++    let (_home, manager, original) = session(&backend).await?;
++    let mut third = add_second_login(&manager, original)?;
++    let tokens = third.tokens.as_mut().unwrap();
++    tokens.login_owner_id = Some("login-3".into());
++    tokens.access_token = token("personal", "user-3", "plus");
++    tokens.id_token = parse_chatgpt_jwt_claims(&tokens.access_token)?;
++    let pending = manager.add_account_login(Arc::new(NoMemberships)).await?;
++    pending.save(third, vec![])?;
++    assert!(manager.remove_saved_account("login-1").is_err());
++    assert!(
++        manager
++            .prepare_saved_account_switch("login-3", "team", &NoMemberships)
++            .await
++            .is_err()
++    );
++    assert_eq!(
++        manager
++            .prepare_saved_account_switch("login-3", "personal", &RestrictedMembership)
++            .await
++            .err()
++            .unwrap()
++            .kind(),
++        io::ErrorKind::PermissionDenied,
++    );
++    assert_eq!(manager.saved_accounts()?[0].id, "login-1");
++    let prepared = manager
++        .prepare_saved_account_switch("login-3", "personal", &NoMemberships)
++        .await?;
++    assert_eq!(manager.saved_accounts()?[0].id, "login-1");
++    let switched = manager.switch_saved_account(prepared).await?;
++    assert_eq!(switched.accounts.len(), 3);
++    assert_eq!(switched.accounts[0].id, "login-3");
++    assert_eq!(
++        manager
++            .auth_cached()
++            .unwrap()
++            .get_chatgpt_user_id()
++            .as_deref(),
++        Some("user-3")
++    );
++    manager.reload().await;
++    assert_eq!(manager.saved_accounts()?[0].id, "login-3");
++    manager.remove_saved_account("login-2")?;
++    manager.rollback_workspace_switch(switched).await?;
++    let saved = manager.saved_accounts()?;
++    assert_eq!(saved.len(), 2);
++    assert_eq!(saved[0].id, "login-1");
++    assert_eq!(saved[1].id, "login-3");
++    Ok(())
++}
+--- a/codex-rs/login/src/auth/manager.rs
++++ b/codex-rs/login/src/auth/manager.rs
+@@ -6,6 +6,7 @@
+ pub use saved_accounts::SavedAccount;
+ pub use saved_accounts::SavedAccountWorkspaceLoader;
+ mod workspace_switching;
++pub use workspace_switching::PreparedAccountSwitch;
+ pub use workspace_switching::WorkspaceLogin;
+ pub use workspace_switching::WorkspaceSwitch;
+
+--- a/codex-rs/login/src/auth/storage/saved_sessions.rs
++++ b/codex-rs/login/src/auth/storage/saved_sessions.rs
+@@ -169,7 +169,28 @@
+         Ok(())
+     }
+
+-    /// A fresh sign-in can replace either saved user's grant, but cannot evict a third user.
++    pub(in crate::auth) fn take_for_logout(
++        document: &mut Option<Self>,
++        session: &str,
++        last_account: bool,
++    ) -> io::Result<AuthDotJson> {
++        let doc = document.as_mut().ok_or_else(missing_login)?;
++        if last_account {
++            if doc.active.id() != Some(session) || !doc.other_sessions.is_empty() {
++                return Err(io::Error::other("Account list changed. Reopen /logout."));
++            }
++            return Ok(document.take().ok_or_else(missing_login)?.active.auth);
++        }
++        let index = doc
++            .other_sessions
++            .iter()
++            .position(|login| login.id() == Some(session))
++            .ok_or_else(missing_login)?;
++        Ok(doc.other_sessions.remove(index).auth)
++    }
++
++    /// Ordinary reauthentication may only select a known user. New users must go
++    /// through the add-account membership checks.
+     pub(in crate::auth) fn install(&mut self, auth: AuthDotJson) -> io::Result<()> {
+         let user = login_user(&auth).ok_or_else(missing_login)?;
+         if login_user(&self.active.auth) != Some(user) {
+@@ -177,23 +198,11 @@
+                 .other_sessions
+                 .iter_mut()
+                 .find(|s| login_user(&s.auth) == Some(user))
+-                .ok_or_else(|| {
+-                    io::Error::other("Log out of one of your two accounts to add another")
+-                })?;
++                .ok_or_else(|| io::Error::other("Use Add account to sign in another user"))?;
+             std::mem::swap(&mut self.active, other);
+         }
+         self.active = SavedLogin::new(auth);
+         self.active.mark_used();
+-        Ok(())
+-    }
+-
+-    pub(in crate::auth) fn can_add(&self) -> io::Result<()> {
+-        if !self.other_sessions.is_empty() {
+-            return Err(io::Error::new(
+-                io::ErrorKind::InvalidInput,
+-                "Log out of one of your two accounts to add another",
+-            ));
+-        }
+         Ok(())
+     }
+
+@@ -202,11 +211,12 @@
+         auth: AuthDotJson,
+         workspaces: Vec<SavedWorkspace>,
+     ) -> io::Result<()> {
+-        self.can_add()?;
+         let mut new_login = SavedLogin::new(auth);
+         let id = new_login.id().ok_or_else(missing_login)?;
+-        if self.active.id() == Some(id)
+-            || login_user(&self.active.auth) == login_user(&new_login.auth)
++        let user = login_user(&new_login.auth);
++        if self
++            .logins()
++            .any(|saved| saved.id() == Some(id) || login_user(&saved.auth) == user)
+         {
+             return Err(io::Error::new(
+                 io::ErrorKind::AlreadyExists,
+--- a/codex-rs/login/src/auth/storage/saved_sessions_tests.rs
++++ b/codex-rs/login/src/auth/storage/saved_sessions_tests.rs
+@@ -43,12 +43,12 @@
+         let mut refreshed = first.clone();
+         refreshed.tokens.as_mut().unwrap().refresh_token = "rotated".into();
+         store.compare_and_save(&first, &refreshed)?;
++        let third = credential("third", "team-c")?;
++        assert!(store.save(&third).is_err());
++        store.edit_sessions(&mut |doc| doc.as_mut().unwrap().add(third.clone(), vec![]))?;
+         assert!(
+             store
+-                .edit_sessions(&mut |doc| doc
+-                    .as_mut()
+-                    .unwrap()
+-                    .add(credential("third", "team-c").unwrap(), vec![]))
++                .edit_sessions(&mut |doc| doc.as_mut().unwrap().add(second.clone(), vec![]))
+                 .is_err()
+         );
+         // A refresh started before another process made Kai inactive.
+@@ -63,9 +63,10 @@
+         assert!(result.is_err());
+         let document = store.sessions()?.unwrap();
+         assert_eq!(document.active.auth, refreshed);
+-        let [other] = document.other_sessions.as_slice() else {
+-            panic!("expected Kai")
++        let [other, last] = document.other_sessions.as_slice() else {
++            panic!("expected two inactive logins")
+         };
++        assert_eq!(last.auth, third);
+         assert_eq!(
+             other.auth.tokens.as_ref().unwrap().refresh_token,
+             "rotated-kai"
+--- /dev/null
++++ b/codex-rs/tui/src/app/account_menu.rs
+@@ -0,0 +1,482 @@
++//! Local ChatGPT account picker. Only display metadata and opaque choices reach the TUI.
++use super::App;
++use super::AppRunControl;
++use super::ExitReason;
++use crate::app_event::AccountAction;
++use crate::app_event::AfterLogout;
++use crate::app_event::AppEvent;
++use crate::app_event::ExitMode;
++use crate::app_server_session::AppServerSession;
++use crate::bottom_pane::SelectionItem;
++use crate::bottom_pane::SelectionViewParams;
++use crate::tui::Tui;
++use codex_app_server_protocol::AccountSession;
++use codex_app_server_protocol::AccountSessionsListParams;
++use codex_app_server_protocol::AccountSessionsLogoutParams;
++use codex_app_server_protocol::AccountSessionsResponse;
++use codex_app_server_protocol::AccountSessionsSwitchParams;
++use codex_app_server_protocol::AccountSessionsSwitchResponse;
++use codex_app_server_protocol::ClientRequest;
++use codex_app_server_protocol::LogoutAccountResponse;
++use color_eyre::eyre::Result;
++use color_eyre::eyre::bail;
++
++impl App {
++    /// A successful switch retires every embedded thread. Relaunch after normal TUI shutdown.
++    pub(super) async fn account_menu(
++        &mut self,
++        tui: &mut Tui,
++        server: &mut AppServerSession,
++        action: AccountAction,
++    ) -> Result<AppRunControl> {
++        if !server.uses_embedded_app_server() {
++            bail!("Use codex --no-daemon to manage local ChatGPT accounts.");
++        }
++        let handle = server.request_handle();
++        let removing = matches!(action, AccountAction::RemoveList);
++        let mut leaving = None;
++        let logging_out = matches!(
++            action,
++            AccountAction::LogoutList | AccountAction::PickReplacement { .. }
++        );
++        if matches!(
++            action,
++            AccountAction::Switch { .. }
++                | AccountAction::Logout {
++                    after: AfterLogout::Switch { .. } | AfterLogout::Close,
++                    ..
++                }
++        ) && self.thread_views.iter_mut().any(|(_, view)| {
++            let chat = &view.chat_widget;
++            chat.is_user_turn_pending_or_running()
++                || chat.realtime_conversation_is_running()
++                || chat.has_queued_follow_up_messages()
++                || !chat.composer_is_empty()
++        }) {
++            bail!("Finish active tasks and save or send drafts before changing accounts.");
++        }
++        match action {
++            AccountAction::Switch { session, workspace } => {
++                switch_account(server, session, workspace).await?;
++                return Ok(AppRunControl::Exit(ExitReason::AccountSwitched));
++            }
++            AccountAction::PickReplacement { session, label } => leaving = Some((session, label)),
++            AccountAction::ConfirmLogout {
++                session,
++                label,
++                after,
++            } => {
++                let subtitle = match &after {
++                    AfterLogout::Stay => "Your current account stays signed in.".into(),
++                    AfterLogout::Close => {
++                        "Last account. Codex will close. Local history will be kept.".into()
++                    }
++                    AfterLogout::Switch { label, .. } => {
++                        format!("Switch to {label} and reopen Codex.")
++                    }
++                };
++                self.chat_widget.show_selection_view(SelectionViewParams {
++                    title: Some(format!("Sign out of {label}?")),
++                    subtitle: Some(subtitle),
++                    items: vec![
++                        SelectionItem {
++                            name: "Cancel".into(),
++                            dismiss_on_select: true,
++                            ..Default::default()
++                        },
++                        SelectionItem {
++                            name: "Sign out".into(),
++                            require_explicit_confirmation: true,
++                            actions: vec![Box::new(move |tx| {
++                                tx.send(AppEvent::AccountMenu(AccountAction::Logout {
++                                    session: session.clone(),
++                                    after: after.clone(),
++                                }));
++                            })],
++                            dismiss_on_select: true,
++                            ..Default::default()
++                        },
++                    ],
++                    ..SelectionViewParams::confirmation()
++                });
++                return Ok(AppRunControl::Continue);
++            }
++            AccountAction::Logout { session, after } => {
++                if let AfterLogout::Switch {
++                    session, workspace, ..
++                } = &after
++                {
++                    switch_account(server, session.clone(), workspace.clone()).await?;
++                }
++                let result = handle
++                    .request_typed::<LogoutAccountResponse>(ClientRequest::AccountSessionsLogout {
++                        request_id: server.next_request_id(),
++                        params: AccountSessionsLogoutParams {
++                            session_id: session,
++                            last_account: matches!(after, AfterLogout::Close),
++                        },
++                    })
++                    .await;
++                if matches!(after, AfterLogout::Switch { .. }) {
++                    return Ok(AppRunControl::Exit(match result {
++                        Ok(_) => ExitReason::AccountSwitched,
++                        Err(_) => ExitReason::Fatal("Account switched, but sign-out could not be confirmed. Reopen Codex and check /account.".into()),
++                    }));
++                }
++                result?;
++                if matches!(after, AfterLogout::Close) {
++                    self.show_shutdown_feedback(tui)?;
++                    return Ok(self.handle_exit_mode(server, ExitMode::ShutdownFirst).await);
++                }
++                self.chat_widget.add_info_message(
++                    "Signed out of the selected account on this device.".into(),
++                    None,
++                );
++                return Ok(AppRunControl::Continue);
++            }
++            AccountAction::Add => {
++                let mut pending = Vec::new();
++                let result = Box::pin(crate::onboarding::onboarding_screen::run_add_account(
++                    tui,
++                    server,
++                    &self.config,
++                    &self.local_settings,
++                    &mut pending,
++                ))
++                .await;
++                for event in pending {
++                    self.handle_app_server_event(server, event).await;
++                }
++                result?;
++            }
++            AccountAction::ConfirmRemoval { session, label } => {
++                self.chat_widget.show_selection_view(SelectionViewParams {
++                    title: Some(format!("Remove {label} from this device?")),
++                    subtitle: Some("Local conversation history will be kept.".into()),
++                    items: vec![
++                        SelectionItem {
++                            name: "Cancel".into(),
++                            actions: vec![Box::new(|tx| {
++                                tx.send(AppEvent::AccountMenu(AccountAction::List))
++                            })],
++                            dismiss_on_select: true,
++                            ..Default::default()
++                        },
++                        SelectionItem {
++                            name: "Remove account".into(),
++                            require_explicit_confirmation: true,
++                            actions: vec![Box::new(move |tx| {
++                                tx.send(AppEvent::AccountMenu(AccountAction::Remove(
++                                    session.clone(),
++                                )));
++                            })],
++                            dismiss_on_select: true,
++                            ..Default::default()
++                        },
++                    ],
++                    ..SelectionViewParams::confirmation()
++                });
++                return Ok(AppRunControl::Continue);
++            }
++            AccountAction::Remove(session_id) => {
++                let response = handle
++                    .request_typed::<AccountSessionsResponse>(
++                        ClientRequest::AccountSessionsRemove {
++                            request_id: server.next_request_id(),
++                            params: AccountSessionsLogoutParams {
++                                session_id,
++                                last_account: false,
++                            },
++                        },
++                    )
++                    .await?;
++                self.show_accounts(response.sessions, false);
++                return Ok(AppRunControl::Continue);
++            }
++            AccountAction::List | AccountAction::RemoveList | AccountAction::LogoutList => {}
++        }
++        let response = handle
++            .request_typed::<AccountSessionsResponse>(ClientRequest::AccountSessionsList {
++                request_id: server.next_request_id(),
++                params: AccountSessionsListParams {
++                    refresh_workspace_metadata: false,
++                },
++            })
++            .await?;
++        if !response.supports_chatgpt_account_switching {
++            bail!(
++                "Account switching requires a managed ChatGPT login and chatgpt_account_switching."
++            );
++        }
++        if logging_out {
++            let title = match &leaving {
++                Some((id, label)) => {
++                    if response.active_session_id.as_ref() != Some(id)
++                        || response.sessions.len() < 2
++                    {
++                        bail!("Account list changed. Reopen /logout.");
++                    }
++                    format!("After signing out of {label}, switch to")
++                }
++                None => "Sign out of which account?".into(),
++            };
++            self.chat_widget.show_selection_view(SelectionViewParams {
++                title: Some(title),
++                subtitle: Some("Local conversation history will be kept.".into()),
++                items: logout_rows(response.sessions, leaving),
++                ..SelectionViewParams::picker()
++            });
++            return Ok(AppRunControl::Continue);
++        }
++        self.show_accounts(response.sessions, removing);
++        Ok(AppRunControl::Continue)
++    }
++
++    fn show_accounts(&mut self, sessions: Vec<AccountSession>, removing: bool) {
++        let plan = self
++            .chat_widget
++            .current_plan_type()
++            .map(crate::status::plan_type_display_name);
++        let mut items = account_rows(sessions, removing, plan);
++        let (title, subtitle) = if removing {
++            ("Remove account", "Only inactive accounts can be removed.")
++        } else {
++            let has_saved = items.len() > 1;
++            items.push(SelectionItem {
++                name: "+ Add account".into(),
++                actions: vec![Box::new(|tx| {
++                    tx.send(AppEvent::AccountMenu(AccountAction::Add))
++                })],
++                dismiss_on_select: true,
++                ..Default::default()
++            });
++            if has_saved {
++                items.push(SelectionItem {
++                    name: "− Remove account".into(),
++                    actions: vec![Box::new(|tx| {
++                        tx.send(AppEvent::AccountMenu(AccountAction::RemoveList))
++                    })],
++                    dismiss_on_select: true,
++                    ..Default::default()
++                });
++            }
++            (
++                "Switch account",
++                "Switching reopens Codex. /logout signs out one account.",
++            )
++        };
++        self.chat_widget.show_selection_view(SelectionViewParams {
++            title: Some(title.into()),
++            subtitle: Some(subtitle.into()),
++            items,
++            ..SelectionViewParams::picker()
++        });
++    }
++}
++
++async fn switch_account(
++    server: &mut AppServerSession,
++    session: String,
++    workspace: String,
++) -> Result<()> {
++    let switched = server
++        .request_handle()
++        .request_typed::<AccountSessionsSwitchResponse>(ClientRequest::AccountSessionsSwitch {
++            request_id: server.next_request_id(),
++            params: AccountSessionsSwitchParams {
++                session_id: session,
++                account_id: workspace,
++                allow_browser_login: false,
++            },
++        })
++        .await?;
++    if matches!(switched, AccountSessionsSwitchResponse::Switched { .. }) {
++        return Ok(());
++    }
++    bail!("Sign in again to use this workspace.");
++}
++
++fn logout_rows(
++    sessions: Vec<AccountSession>,
++    leaving: Option<(String, String)>,
++) -> Vec<SelectionItem> {
++    let last = sessions.len() == 1;
++    sessions
++        .into_iter()
++        .enumerate()
++        .filter_map(|(i, account)| {
++            if leaving.is_some() && account.is_active {
++                return None;
++            }
++            let name = account
++                .email
++                .or(account.display_name)
++                .unwrap_or_else(|| format!("Account {}", i + 1));
++            let label = name.clone();
++            let session = account.session_id;
++            let active = account.is_active;
++            let workspace = account.selected_workspace_account_id;
++            let leaving = leaving.clone();
++            Some(SelectionItem {
++                name,
++                is_current: active,
++                is_disabled: leaving.is_some() && workspace.is_none(),
++                require_explicit_confirmation: true,
++                dismiss_on_select: true,
++                actions: vec![Box::new(move |tx| {
++                    let action = match &leaving {
++                        Some((id, old_label)) => {
++                            let Some(workspace) = &workspace else { return };
++                            AccountAction::ConfirmLogout {
++                                session: id.clone(),
++                                label: old_label.clone(),
++                                after: AfterLogout::Switch {
++                                    session: session.clone(),
++                                    workspace: workspace.clone(),
++                                    label: label.clone(),
++                                },
++                            }
++                        }
++                        None if active && !last => AccountAction::PickReplacement {
++                            session: session.clone(),
++                            label: label.clone(),
++                        },
++                        None => AccountAction::ConfirmLogout {
++                            session: session.clone(),
++                            label: label.clone(),
++                            after: if active {
++                                AfterLogout::Close
++                            } else {
++                                AfterLogout::Stay
++                            },
++                        },
++                    };
++                    tx.send(AppEvent::AccountMenu(action));
++                })],
++                ..Default::default()
++            })
++        })
++        .collect()
++}
++
++fn account_rows(
++    sessions: Vec<AccountSession>,
++    removing: bool,
++    plan: Option<String>,
++) -> Vec<SelectionItem> {
++    sessions
++        .into_iter()
++        .enumerate()
++        .filter_map(|(index, account)| {
++            if removing && account.is_active {
++                return None;
++            }
++            let session = account.session_id;
++            let workspace = account.selected_workspace_account_id;
++            let name = account
++                .email
++                .or(account.display_name)
++                .unwrap_or_else(|| format!("Account {}", index + 1));
++            let label = name.clone();
++            let disabled = account.is_active || (!removing && workspace.is_none());
++            let description = if account.is_active {
++                Some(
++                    plan.as_ref()
++                        .map_or_else(|| "Current".into(), |p| format!("Current · {p}")),
++                )
++            } else {
++                account
++                    .workspaces
++                    .iter()
++                    .find(|w| Some(&w.account_id) == workspace.as_ref())
++                    .and_then(|w| w.name.clone())
++            };
++            Some(SelectionItem {
++                name,
++                is_current: account.is_active,
++                is_disabled: disabled,
++                description,
++                require_explicit_confirmation: true,
++                actions: vec![Box::new(move |tx| {
++                    if removing {
++                        tx.send(AppEvent::AccountMenu(AccountAction::ConfirmRemoval {
++                            session: session.clone(),
++                            label: label.clone(),
++                        }));
++                        return;
++                    }
++                    if let Some(workspace) = &workspace {
++                        tx.send(AppEvent::AccountMenu(AccountAction::Switch {
++                            session: session.clone(),
++                            workspace: workspace.clone(),
++                        }));
++                    }
++                })],
++                dismiss_on_select: true,
++                ..Default::default()
++            })
++        })
++        .collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use pretty_assertions::assert_eq;
++
++    #[test]
++    fn logout_and_removal_target_logins_even_when_accounts_share_a_workspace() {
++        let accounts = (0..4)
++            .map(|i| AccountSession {
++                session_id: format!("session-{i}"),
++                email: Some(format!("user-{i}@example.test")),
++                display_name: None,
++                user_id: None,
++                image_url: None,
++                last_used_at: 0,
++                is_active: i == 0,
++                selected_workspace_account_id: Some("shared".into()),
++                workspaces: vec![],
++            })
++            .collect::<Vec<_>>();
++        let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
++        let tx = crate::app_event_sender::AppEventSender::for_app(send);
++        let logout = logout_rows(accounts.clone(), None);
++        assert_eq!(logout.len(), 4);
++        logout[0].actions[0](&tx);
++        let Ok(AppEvent::AccountMenu(AccountAction::PickReplacement { session, label })) =
++            events.try_recv()
++        else {
++            panic!("expected replacement picker");
++        };
++        let choices = logout_rows(accounts.clone(), Some((session, label)));
++        assert_eq!(choices.len(), 3);
++        choices[1].actions[0](&tx);
++        assert!(
++            matches!(events.try_recv(), Ok(AppEvent::AccountMenu(AccountAction::ConfirmLogout {
++            session, after: AfterLogout::Switch { session: next, .. }, ..
++        })) if session == "session-0" && next == "session-2")
++        );
++        logout[3].actions[0](&tx);
++        assert!(
++            matches!(events.try_recv(), Ok(AppEvent::AccountMenu(AccountAction::ConfirmLogout {
++            session, after: AfterLogout::Stay, ..
++        })) if session == "session-3")
++        );
++        logout_rows(vec![accounts[0].clone()], None)[0].actions[0](&tx);
++        assert!(matches!(
++            events.try_recv(),
++            Ok(AppEvent::AccountMenu(AccountAction::ConfirmLogout {
++                after: AfterLogout::Close,
++                ..
++            }))
++        ));
++        let rows = account_rows(accounts.clone(), false, Some("Plus".into()));
++        assert_eq!(rows.len(), 4);
++        assert!(rows[0].is_current && rows[0].is_disabled);
++        assert!(rows[1..].iter().all(|row| !row.is_disabled));
++        let remove = account_rows(accounts, true, None);
++        assert_eq!(remove.len(), 3);
++        assert!(remove.iter().all(|row| !row.is_current));
++    }
++}
+--- a/codex-rs/tui/src/app/event_dispatch.rs
++++ b/codex-rs/tui/src/app/event_dispatch.rs
+@@ -1412,6 +1412,19 @@
+                     }
+                 }
+             },
++            AppEvent::AccountMenu(action) => {
++                match Box::pin(self.account_menu(tui, app_server, action)).await {
++                    Ok(AppRunControl::Continue) => {}
++                    Ok(exit) => return Ok(exit),
++                    Err(error) => self.chat_widget.add_error_message(error.to_string()),
++                }
++            }
++            AppEvent::Logout if self.chat_widget.has_chatgpt_account() || !matches!(
++                self.chat_widget.status_account_display(),
++                Some(crate::status::StatusAccountDisplay::ApiKey)
++            ) => {
++                self.app_event_tx.send(AppEvent::AccountMenu(crate::app_event::AccountAction::LogoutList));
++            }
+             AppEvent::Logout => match app_server.logout_account().await {
+                 Ok(()) => {
+                     self.show_shutdown_feedback(tui)?;
+--- a/codex-rs/tui/src/app/exit_summary.rs
++++ b/codex-rs/tui/src/app/exit_summary.rs
+@@ -138,7 +138,7 @@
+                         })
+                 }
+                 ExitReason::Fatal(_) => true,
+-                ExitReason::TurnInterrupted => false,
++                ExitReason::TurnInterrupted | ExitReason::AccountSwitched => false,
+             };
+             let stop_hint = turn_may_be_running.then(|| {
+                 self.keymap
+@@ -198,6 +198,7 @@
+                     "Disconnected from this task. Any running work continues."
+                 }
+                 ExitReason::Fatal(_) => "Disconnected from this task. Work may still be running.",
++                ExitReason::AccountSwitched => "Account switched.",
+                 ExitReason::TurnInterrupted => {
+                     "Disconnected from this task. The current turn was stopped."
+                 }
+--- a/codex-rs/tui/src/app/startup.rs
++++ b/codex-rs/tui/src/app/startup.rs
+@@ -2254,7 +2254,9 @@
+         };
+         if matches!(
+             exit_reason_result,
+-            Ok(ExitReason::UserRequested | ExitReason::TurnInterrupted)
++            Ok(ExitReason::UserRequested
++                | ExitReason::TurnInterrupted
++                | ExitReason::AccountSwitched)
+         ) && let Some(reporter) = &mut tui.terminal_resume
+         {
+             reporter.clear(&mut std::io::stdout());
+--- a/codex-rs/tui/src/app.rs
++++ b/codex-rs/tui/src/app.rs
+@@ -195,6 +195,7 @@
+ use tokio_util::sync::CancellationToken;
+ use toml::Value as TomlValue;
+ use uuid::Uuid;
++mod account_menu;
+ mod account_status;
+ mod agent_message_consolidation;
+ mod agent_navigation;
+@@ -559,6 +560,7 @@
+ pub enum ExitReason {
+     #[default]
+     UserRequested,
++    AccountSwitched,
+     TurnInterrupted,
+     Fatal(String),
+ }
+--- a/codex-rs/tui/src/app_event.rs
++++ b/codex-rs/tui/src/app_event.rs
+@@ -332,6 +332,53 @@
+     }
+ }
+
++#[derive(Clone)]
++pub(crate) enum AfterLogout {
++    Stay,
++    Close,
++    Switch {
++        session: String,
++        workspace: String,
++        label: String,
++    },
++}
++
++pub(crate) enum AccountAction {
++    List,
++    Add,
++    Switch {
++        session: String,
++        workspace: String,
++    },
++    LogoutList,
++    PickReplacement {
++        session: String,
++        label: String,
++    },
++    ConfirmLogout {
++        session: String,
++        label: String,
++        after: AfterLogout,
++    },
++    Logout {
++        session: String,
++        after: AfterLogout,
++    },
++    RemoveList,
++    ConfirmRemoval {
++        session: String,
++        label: String,
++    },
++    Remove(String),
++}
++
++// Event diagnostics must not include account identifiers or email addresses.
++impl std::fmt::Debug for AccountAction {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("AccountAction")
++    }
++}
++
+ #[allow(clippy::large_enum_variant)]
+ #[derive(Debug, IntoStaticStr)]
+ pub(crate) enum AppEvent {
+@@ -933,6 +980,8 @@
+         action: RunningTaskExitAction,
+         thread_id: ThreadId,
+     },
++
++    AccountMenu(AccountAction),
+
+     /// Request app-server account logout, then exit after it succeeds.
+     Logout,
+--- a/codex-rs/tui/src/bottom_pane/chat_composer.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer.rs
+@@ -579,6 +579,7 @@
+                 | SlashCommand::Memories
+                 | SlashCommand::Quit
+                 | SlashCommand::Exit
++                | SlashCommand::Account
+                 | SlashCommand::Logout
+                 | SlashCommand::Copy
+                 | SlashCommand::Raw
+--- a/codex-rs/tui/src/chatwidget/slash_dispatch.rs
++++ b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+@@ -570,6 +570,10 @@
+             }
+             SlashCommand::Quit | SlashCommand::Exit => {
+                 self.request_quit_without_confirmation();
++            }
++            SlashCommand::Account => {
++                self.app_event_tx
++                    .send(AppEvent::AccountMenu(crate::app_event::AccountAction::List));
+             }
+             SlashCommand::Logout => {
+                 self.app_event_tx.send(AppEvent::Logout);
+@@ -1485,6 +1489,7 @@
+             | SlashCommand::Memories
+             | SlashCommand::Quit
+             | SlashCommand::Exit
++            | SlashCommand::Account
+             | SlashCommand::Logout
+             | SlashCommand::Mention
+             | SlashCommand::Skills
+--- a/codex-rs/tui/src/main.rs
++++ b/codex-rs/tui/src/main.rs
+@@ -45,7 +45,9 @@
+                 eprintln!("ERROR: {message}");
+                 true
+             }
+-            ExitReason::UserRequested | ExitReason::TurnInterrupted => false,
++            ExitReason::UserRequested
++            | ExitReason::TurnInterrupted
++            | ExitReason::AccountSwitched => false,
+         };
+
+         exit_info.print_exit_messages();
+--- a/codex-rs/tui/src/onboarding/auth/headless_chatgpt_login.rs
++++ b/codex-rs/tui/src/onboarding/auth/headless_chatgpt_login.rs
+@@ -1,4 +1,3 @@
+-use codex_app_server_protocol::ClientRequest;
+ use codex_app_server_protocol::LoginAccountParams;
+ use codex_app_server_protocol::LoginAccountResponse;
+ use ratatui::buffer::Buffer;
+@@ -18,7 +17,6 @@
+ use super::SignInState;
+ use super::cancel_login_attempt;
+ use super::mark_url_hyperlink;
+-use super::onboarding_request_id;
+
+ pub(super) fn start_headless_chatgpt_login(widget: &mut AuthModeWidget) {
+     let request_id = Uuid::new_v4().to_string();
+@@ -30,12 +28,10 @@
+     let sign_in_state = widget.sign_in_state.clone();
+     let request_frame = widget.request_frame.clone();
+     let error = widget.error.clone();
++    let request = widget.chatgpt_login_request(LoginAccountParams::ChatgptDeviceCode);
+     tokio::spawn(async move {
+         match request_handle
+-            .request_typed::<LoginAccountResponse>(ClientRequest::LoginAccount {
+-                request_id: onboarding_request_id(),
+-                params: LoginAccountParams::ChatgptDeviceCode,
+-            })
++            .request_typed::<LoginAccountResponse>(request)
+             .await
+         {
+             Ok(LoginAccountResponse::ChatgptDeviceCode {
+@@ -60,13 +56,13 @@
+                     cancel_login_attempt(&request_handle, login_id).await;
+                 }
+             }
+-            Ok(other) => {
++            Ok(_) => {
+                 let _updated = set_device_code_error_for_active_attempt(
+                     &sign_in_state,
+                     &request_frame,
+                     &error,
+                     &request_id,
+-                    format!("Unexpected account/login/start response: {other:?}"),
++                    "Unexpected device login response".into(),
+                 );
+             }
+             Err(err) => {
+--- a/codex-rs/tui/src/onboarding/auth.rs
++++ b/codex-rs/tui/src/onboarding/auth.rs
+@@ -83,6 +83,7 @@
+ #[derive(Clone)]
+ pub(crate) enum SignInState {
+     PickMode,
++    AddingInBrowser,
+     ChatGptContinueInBrowser(ContinueInBrowserState),
+     #[allow(dead_code)]
+     ChatGptDeviceCode(ContinueWithDeviceCodeState),
+@@ -309,6 +310,7 @@
+ pub(crate) struct AuthModeWidget {
+     pub request_frame: FrameRequester,
+     pub highlighted_mode: SignInOption,
++    pub(super) adding_account: bool,
+     pub(super) activation_key_guard: Option<ActivationKeyGuard>,
+     pub error: Arc<RwLock<Option<String>>>,
+     pub sign_in_state: Arc<RwLock<SignInState>>,
+@@ -339,6 +341,7 @@
+     pub(crate) fn cancel_active_attempt(&self) {
+         let mut sign_in_state = self.sign_in_state.write().unwrap();
+         match &*sign_in_state {
++            SignInState::AddingInBrowser => {}
+             SignInState::ChatGptContinueInBrowser(state) => {
+                 let request_handle = self.app_server_request_handle.clone();
+                 let login_id = state.login_id.clone();
+@@ -418,6 +421,9 @@
+     }
+
+     fn displayed_sign_in_options(&self) -> Vec<SignInOption> {
++        if self.adding_account {
++            return vec![SignInOption::ChatGpt, SignInOption::DeviceCode];
++        }
+         if self.highlighted_mode.is_alternative() {
+             let mut options = vec![SignInOption::ApiKey];
+             if self.bedrock_setup_enabled {
+@@ -549,7 +555,9 @@
+     }
+
+     fn render_pick_mode(&self, area: Rect, buf: &mut Buffer) {
+-        let mut lines: Vec<Line> = if self.highlighted_mode.is_alternative() {
++        let mut lines: Vec<Line> = if self.adding_account {
++            vec!["  Add a ChatGPT account".into(), "".into()]
++        } else if self.highlighted_mode.is_alternative() {
+             vec!["  Sign in another way".into(), "".into()]
+         } else if self.bedrock_setup_enabled || self.gcp_setup_enabled || self.gateway_setup_enabled
+         {
+@@ -677,7 +685,7 @@
+         }
+
+         let options_end = lines.len();
+-        if !self.is_api_login_allowed() {
++        if !self.adding_account && !self.is_api_login_allowed() {
+             lines.push(
+                 "  API key login is disabled by this workspace. Sign in with ChatGPT to continue."
+                     .dim()
+@@ -690,7 +698,7 @@
+             self.confirm_binding().into(),
+             " to continue".dim(),
+         ]));
+-        if self.highlighted_mode.is_alternative() {
++        if self.adding_account || self.highlighted_mode.is_alternative() {
+             lines.push(Line::from(vec![
+                 "  Press ".dim(),
+                 self.cancel_binding().into(),
+@@ -1082,6 +1090,14 @@
+         self.request_frame.schedule_frame();
+     }
+
++    fn chatgpt_login_request(&self, params: LoginAccountParams) -> ClientRequest {
++        let request_id = onboarding_request_id();
++        if self.adding_account {
++            return ClientRequest::AddChatgptAccount { request_id, params };
++        }
++        ClientRequest::LoginAccount { request_id, params }
++    }
++
+     fn handle_existing_chatgpt_login(&mut self) -> bool {
+         if matches!(
+             self.login_status,
+@@ -1104,6 +1120,16 @@
+         }
+
+         self.set_error(/*message*/ None);
++        let adding = self.adding_account;
++        if adding {
++            *self.sign_in_state.write().unwrap() = SignInState::AddingInBrowser;
++            self.request_frame.schedule_frame();
++        }
++        let request = self.chatgpt_login_request(LoginAccountParams::Chatgpt {
++            app_brand: None,
++            codex_streamlined_login: adding,
++            use_hosted_login_success_page: false,
++        });
+         let app_server_target = self.app_server_target.clone();
+         let request_handle = self.app_server_request_handle.clone();
+         let sign_in_state = self.sign_in_state.clone();
+@@ -1111,31 +1137,28 @@
+         let request_frame = self.request_frame.clone();
+         tokio::spawn(async move {
+             match request_handle
+-                .request_typed::<LoginAccountResponse>(ClientRequest::LoginAccount {
+-                    request_id: onboarding_request_id(),
+-                    params: LoginAccountParams::Chatgpt {
+-                        app_brand: None,
+-                        codex_streamlined_login: false,
+-                        use_hosted_login_success_page: false,
+-                    },
+-                })
++                .request_typed::<LoginAccountResponse>(request)
+                 .await
+             {
+                 Ok(LoginAccountResponse::Chatgpt { login_id, auth_url }) => {
+                     *error.write().unwrap() = None;
+-                    show_chatgpt_login_in_browser(
++                    if !show_chatgpt_login_in_browser(
+                         &app_server_target,
+                         &sign_in_state,
+                         &request_frame,
+-                        ContinueInBrowserState { login_id, auth_url },
++                        ContinueInBrowserState {
++                            login_id: login_id.clone(),
++                            auth_url,
++                        },
++                        adding,
+                         webbrowser::open,
+-                    );
+-                }
+-                Ok(other) => {
++                    ) {
++                        cancel_login_attempt(&request_handle, login_id).await;
++                    }
++                }
++                Ok(_) => {
+                     *sign_in_state.write().unwrap() = SignInState::PickMode;
+-                    *error.write().unwrap() = Some(format!(
+-                        "Unexpected account/login/start response: {other:?}"
+-                    ));
++                    *error.write().unwrap() = Some("Unexpected browser login response".into());
+                 }
+                 Err(err) => {
+                     *sign_in_state.write().unwrap() = SignInState::PickMode;
+@@ -1177,7 +1200,11 @@
+
+         if notification.success {
+             self.set_error(/*message*/ None);
+-            *self.sign_in_state.write().unwrap() = SignInState::ChatGptSuccessMessage;
++            *self.sign_in_state.write().unwrap() = if self.adding_account {
++                SignInState::ChatGptSuccess
++            } else {
++                SignInState::ChatGptSuccessMessage
++            };
+         } else {
+             self.set_error(notification.error);
+             *self.sign_in_state.write().unwrap() = SignInState::PickMode;
+@@ -1209,6 +1236,7 @@
+         let sign_in_state = self.sign_in_state.read().unwrap();
+         match &*sign_in_state {
+             SignInState::PickMode
++            | SignInState::AddingInBrowser
+             | SignInState::ApiKeyEntry(_)
+             | SignInState::ChatGptContinueInBrowser(_)
+             | SignInState::ChatGptDeviceCode(_)
+@@ -1238,6 +1266,9 @@
+             SignInState::PickMode => {
+                 self.render_pick_mode(area, buf);
+             }
++            SignInState::AddingInBrowser => {
++                Paragraph::new("  Starting browser sign-in…  Esc to cancel").render(area, buf);
++            }
+             SignInState::ChatGptContinueInBrowser(state) => {
+                 self.render_continue_in_browser(area, buf, state);
+             }
+@@ -1312,20 +1343,23 @@
+     sign_in_state: &RwLock<SignInState>,
+     request_frame: &FrameRequester,
+     login: ContinueInBrowserState,
++    adding: bool,
+     open: impl FnOnce(&str) -> std::io::Result<()>,
+-) {
++) -> bool {
++    let mut state = sign_in_state.write().unwrap();
++    if adding && !matches!(*state, SignInState::AddingInBrowser) {
++        return false;
++    }
+     let url = login.auth_url.clone();
+-    *sign_in_state.write().unwrap() = SignInState::ChatGptContinueInBrowser(login);
++    *state = SignInState::ChatGptContinueInBrowser(login);
++    drop(state);
+     request_frame.schedule_frame();
+
+     // Local daemons use a remote request handle, but their callback is local.
+-    if target.uses_remote_workspace() {
+-        return;
+-    }
+-
+-    if let Err(err) = open(&url) {
+-        tracing::warn!("failed to open browser for login URL: {err}");
+-    }
++    if !target.uses_remote_workspace() && open(&url).is_err() {
++        tracing::warn!("failed to open browser for login");
++    }
++    true
+ }
+
+ #[cfg(test)]
+@@ -1394,6 +1428,7 @@
+                     login_id: "login-1".to_string(),
+                     auth_url: url.to_string(),
+                 },
++                /*adding*/ false,
+                 |url| {
+                     opened_url = Some(url.to_owned());
+                     Ok(())
+@@ -1417,6 +1452,7 @@
+                 login_id: "login-1".to_string(),
+                 auth_url: "https://example.test/authorize".to_string(),
+             },
++            /*adding*/ false,
+             |_| {
+                 widget.on_account_login_completed(AccountLoginCompletedNotification {
+                     login_id: Some("login-1".to_string()),
+@@ -1481,6 +1517,7 @@
+         let widget = AuthModeWidget {
+             request_frame: FrameRequester::test_dummy(),
+             highlighted_mode: SignInOption::ChatGpt,
++            adding_account: false,
+             activation_key_guard: None,
+             error: Arc::new(RwLock::new(None)),
+             sign_in_state: Arc::new(RwLock::new(SignInState::PickMode)),
+@@ -1496,6 +1533,34 @@
+             animations_suppressed: std::cell::Cell::new(false),
+         };
+         (widget, codex_home)
++    }
++
++    #[tokio::test]
++    async fn add_account_offers_chatgpt_only_and_cancels_late_browser_start() {
++        let (mut widget, _tmp) = widget_forced_chatgpt().await;
++        widget.auth_config.forced_login_method = None;
++        widget.adding_account = true;
++        assert_eq!(
++            widget.displayed_sign_in_options(),
++            vec![SignInOption::ChatGpt, SignInOption::DeviceCode]
++        );
++        assert!(matches!(
++            widget.chatgpt_login_request(LoginAccountParams::ChatgptDeviceCode),
++            ClientRequest::AddChatgptAccount { .. }
++        ));
++        *widget.sign_in_state.write().unwrap() = SignInState::AddingInBrowser;
++        widget.cancel_active_attempt();
++        assert!(!show_chatgpt_login_in_browser(
++            &widget.app_server_target,
++            &widget.sign_in_state,
++            &widget.request_frame,
++            ContinueInBrowserState {
++                login_id: "cancelled".into(),
++                auth_url: "https://example.test".into()
++            },
++            /*adding*/ true,
++            |_| panic!("opened a cancelled login"),
++        ));
+     }
+
+     #[tokio::test]
+--- a/codex-rs/tui/src/onboarding/onboarding_screen.rs
++++ b/codex-rs/tui/src/onboarding/onboarding_screen.rs
+@@ -57,6 +57,7 @@
+ use crate::tui::MouseCapture;
+ use crate::tui::Tui;
+ use crate::tui::TuiEvent;
++use color_eyre::eyre::OptionExt;
+ use color_eyre::eyre::Result;
+ use color_eyre::eyre::WrapErr;
+ use std::ops::ControlFlow;
+@@ -187,6 +188,7 @@
+                 steps.push(Step::Auth(AuthModeWidget {
+                     request_frame: tui.frame_requester(),
+                     highlighted_mode,
++                    adding_account: false,
+                     activation_key_guard: None,
+                     error: Arc::new(RwLock::new(None)),
+                     sign_in_state: Arc::new(RwLock::new(SignInState::PickMode)),
+@@ -382,8 +384,11 @@
+         let text_entry_context = self.text_entry_context();
+         let should_quit = key_event.kind == KeyEventKind::Press
+             && (keys::QUIT.is_pressed(key_event)
+-                || matches!(self.steps.as_slice(), [Step::GatewayDevice(_)])
+-                    && keys::CANCEL.is_pressed(key_event))
++                || keys::CANCEL.is_pressed(key_event)
++                    && (matches!(self.steps.as_slice(), [Step::GatewayDevice(_)])
++                        || self.steps.iter().any(
++                            |step| matches!(step, Step::Auth(widget) if widget.adding_account),
++                        )))
+             && !suppress_quit_while_typing(key_event, text_entry_context);
+         if should_quit {
+             if self.is_auth_in_progress() {
+@@ -676,26 +681,88 @@
+     run_onboarding_screen(screen, request_handle, app_server, tui).await
+ }
+
++/// Other events belong to the running TUI. The caller replays them even on cancellation.
++pub(crate) async fn run_add_account(
++    tui: &mut Tui,
++    server: &mut AppServerSession,
++    config: &Config,
++    local_settings: &crate::local_settings::LocalSettings,
++    pending: &mut Vec<AppServerEvent>,
++) -> Result<()> {
++    if !config
++        .auth_config()
++        .is_login_method_allowed(ForcedLoginMethod::Chatgpt)
++    {
++        color_eyre::eyre::bail!("ChatGPT login is disabled by this workspace.");
++    }
++    let handle = server.request_handle();
++    let mut screen = OnboardingScreen::new(
++        tui,
++        OnboardingScreenArgs {
++            show_login_screen: true,
++            gateway_setup_enabled: false,
++            gcp_setup_enabled: false,
++            bedrock_setup_enabled: false,
++            show_trust_screen: false,
++            remote_project_trust: None,
++            login_status: LoginStatus::NotAuthenticated,
++            app_server_target: crate::AppServerTarget::Embedded,
++            app_server_request_handle: Some(handle.clone()),
++            config: config.clone(),
++            local_settings: local_settings.clone(),
++        },
++    )
++    .await;
++    screen
++        .auth_widget_mut()
++        .ok_or_eyre("The account login screen is unavailable.")?
++        .adding_account = true;
++    let result = run_screen(screen, Some(handle), Some(server), tui, Some(pending)).await;
++    tui.frame_requester().schedule_frame();
++    result.map(|_| ())
++}
++
+ pub(super) async fn run_onboarding_screen(
+     onboarding_screen: OnboardingScreen,
+     app_server_request_handle: Option<AppServerRequestHandle>,
+     app_server: Option<&mut AppServerSession>,
+     tui: &mut Tui,
+ ) -> Result<OnboardingResult> {
++    run_screen(
++        onboarding_screen,
++        app_server_request_handle,
++        app_server,
++        tui,
++        None,
++    )
++    .await
++}
++
++async fn run_screen(
++    mut onboarding_screen: OnboardingScreen,
++    app_server_request_handle: Option<AppServerRequestHandle>,
++    app_server: Option<&mut AppServerSession>,
++    tui: &mut Tui,
++    pending: Option<&mut Vec<AppServerEvent>>,
++) -> Result<OnboardingResult> {
+     // Let the terminal select and copy login URLs and device codes, even in fullscreen mode.
+     let previous_mouse_capture = tui.mouse_capture;
+     let result = match tui.set_mouse_capture(MouseCapture::Disabled) {
+         Ok(()) => {
+             run_onboarding_screen_inner(
+-                onboarding_screen,
++                &mut onboarding_screen,
+                 app_server_request_handle,
+                 app_server,
+                 tui,
++                pending,
+             )
+             .await
+         }
+         Err(error) => Err(error.into()),
+     };
++    if result.is_err() {
++        onboarding_screen.cancel_auth_if_active();
++    }
+     let restore = tui.set_mouse_capture(previous_mouse_capture);
+     result.and_then(|result| restore.map(|()| result).map_err(Into::into))
+ }
+@@ -714,10 +781,11 @@
+ }
+
+ async fn run_onboarding_screen_inner(
+-    mut onboarding_screen: OnboardingScreen,
++    onboarding_screen: &mut OnboardingScreen,
+     app_server_request_handle: Option<AppServerRequestHandle>,
+     mut app_server: Option<&mut AppServerSession>,
+     tui: &mut Tui,
++    mut pending: Option<&mut Vec<AppServerEvent>>,
+ ) -> Result<OnboardingResult> {
+     use tokio_stream::StreamExt;
+     let mut directory_trust_persisted = false;
+@@ -726,7 +794,7 @@
+     let mut pending_copy: Option<(u64, String)> = None;
+
+     tui.draw(u16::MAX, |frame| {
+-        frame.render_widget_ref(&onboarding_screen, frame.area());
++        frame.render_widget_ref(&*onboarding_screen, frame.area());
+     })?;
+
+     tui.discard_pending_input_before_interactive_screen()?;
+@@ -806,7 +874,7 @@
+                             }
+                             if !directory_trust_persisted {
+                                 directory_trust_persisted = persist_selected_trust(
+-                                    &mut onboarding_screen,
++                                    onboarding_screen,
+                                     app_server_request_handle.clone(),
+                                 )
+                                 .await;
+@@ -875,7 +943,7 @@
+                                 did_full_clear_after_success = true;
+                             }
+                             tui.draw(u16::MAX, |frame| {
+-                                frame.render_widget_ref(&onboarding_screen, frame.area());
++                                frame.render_widget_ref(&*onboarding_screen, frame.area());
+                             })?;
+                         }
+                         TuiEvent::Mouse(_) => {}
+@@ -893,7 +961,19 @@
+                 let Some(event) = event else {
+                     return Err(color_eyre::eyre::eyre!(super::SETUP_CONNECTION_LOST));
+                 };
+-                if let (Some(server), [Step::GatewayDevice(prompt)]) = (app_server.as_deref(), onboarding_screen.steps.as_slice()) {
++                if let Some(pending) = pending.as_deref_mut() {
++                    match event.event {
++                        AppServerEvent::ServerNotification(notification)
++                            if matches!(notification.as_ref(), ServerNotification::AccountLoginCompleted(_)) => {
++                            onboarding_screen.handle_app_server_notification(*notification);
++                        }
++                        disconnected @ AppServerEvent::Disconnected { .. } => {
++                            pending.push(disconnected);
++                            color_eyre::eyre::bail!(super::SETUP_CONNECTION_LOST);
++                        }
++                        event => pending.push(event),
++                    }
++                } else if let (Some(server), [Step::GatewayDevice(prompt)]) = (app_server.as_deref(), onboarding_screen.steps.as_slice()) {
+                     onboarding_screen.is_done = crate::device_login::handle_event_during_device_login(
+                         prompt,
+                         event.event,
+@@ -918,7 +998,7 @@
+         }
+
+         discard_pending_input_on_trust_step_transition(
+-            &onboarding_screen,
++            onboarding_screen,
+             &mut trust_step_was_active,
+             |onboarding_screen| {
+                 tui.draw(u16::MAX, |frame| {
+--- a/codex-rs/tui/src/slash_command.rs
++++ b/codex-rs/tui/src/slash_command.rs
+@@ -73,6 +73,7 @@
+     Mcp,
+     Apps,
+     Plugins,
++    Account,
+     Logout,
+     Quit,
+     Exit,
+@@ -163,7 +164,8 @@
+             }
+             SlashCommand::Apps => "manage apps",
+             SlashCommand::Plugins => "browse plugins",
+-            SlashCommand::Logout => "log out of Codex",
++            SlashCommand::Account => "switch or manage saved ChatGPT accounts",
++            SlashCommand::Logout => "choose a ChatGPT account to sign out",
+             SlashCommand::Rollout => "print the rollout file path",
+             SlashCommand::TestApproval => "test approval request",
+         }
+@@ -262,6 +264,7 @@
+                 | SlashCommand::DebugConfig
+                 | SlashCommand::Pwd
+                 | SlashCommand::Rollout
++                | SlashCommand::Account
+                 | SlashCommand::Copy
+                 | SlashCommand::Raw
+         )
+@@ -289,6 +292,7 @@
+             | SlashCommand::Plan
+             | SlashCommand::Cd
+             | SlashCommand::Clear
++            | SlashCommand::Account
+             | SlashCommand::Logout
+             | SlashCommand::MemoryDrop
+             | SlashCommand::MemoryUpdate => false,

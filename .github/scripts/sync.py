@@ -12,6 +12,7 @@ patch = b"".join(Path("patches", name).read_bytes() for name in (
     "local-history.patch",
     "composer-predictions.patch",
     "empty-session-end.patch",
+    "account-switching.patch",
 ))
 recipe = Path("termux-packages/packages/codex/build.sh")
 

@@ -11,6 +11,7 @@ on:
       - patches/local-history.patch
       - patches/composer-predictions.patch
       - patches/empty-session-end.patch
+      - patches/account-switching.patch
 
 permissions:
   contents: read
@@ -161,4 +162,4 @@ jobs:
           git push origin HEAD:refs/heads/main
           gh release create "termux-$VERSION" "dist/$deb" "dist/$deb.sha256" \
             --target "$(git rev-parse HEAD)" --title "Termux Codex $VERSION · ARM64" \
-            --notes "Termux ARM64 自定义构建，包含本地会话列表、Tab 输入预测与空会话退出修复。预测默认开启，可设置 CODEX_TAB_PREDICTIONS=0 关闭，模型调用可能消耗额度。已校验包版本、架构、Android 链接器和 SHA-256。未做真机运行测试。构建记录见 $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            --notes "Termux ARM64 自定义构建，包含本地会话列表、Tab 输入预测与空会话退出修复。用 codex --no-daemon 启动后，/account 可添加、手动切换或移除非当前 ChatGPT 账号。切换会重启 CLI。/logout 可选择退出一个账号，退出当前账号时先选接替账号，退出最后一个账号后关闭 CLI。命令行 codex logout 仍会退出全部账号。预测默认开启，可设置 CODEX_TAB_PREDICTIONS=0 关闭，模型调用可能消耗额度。已校验包版本、架构、Android 链接器和 SHA-256。未做真机运行测试。构建记录见 $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
