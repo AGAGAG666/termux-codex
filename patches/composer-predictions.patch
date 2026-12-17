@@ -102,11 +102,14 @@
          let mut recourse = self.safety_recourse.take_if(|_| live_turn);
          let was_replaying_turn_completion = self.thread_usage.replaying_turn_completion;
          self.thread_usage.replaying_turn_completion = replay_kind.is_some();
-@@ -668,6 +671,31 @@
+@@ -668,6 +671,34 @@
              self.finish_realtime_turn(&notification.turn.id);
          }
          self.thread_usage.replaying_turn_completion = was_replaying_turn_completion;
 +        if predict_after_completion && !self.is_user_turn_pending_or_running() {
++            if self.bottom_pane.release_tab_prediction(&notification.turn.id) {
++                return;
++            }
 +            self.prepare_tab_prediction(notification.turn.id, /*in_progress*/ false);
 +            return;
 +        }
@@ -134,7 +137,7 @@
      }
 
      fn handle_item_started_notification(
-@@ -676,6 +704,20 @@
+@@ -676,6 +707,20 @@
          replay_kind: Option<ReplayKind>,
      ) {
          self.restore_realtime_transcripts_before_turn(&notification.turn_id);
@@ -155,7 +158,7 @@
          match notification.item.payload {
              ThreadItemPayload::UserMessage {
                  content, client_id, ..
-@@ -704,8 +746,13 @@
+@@ -704,8 +749,13 @@
                          .transcript
                          .has_replayed_cloud_text(&notification.turn_id, &id)
                      || questions.is_some()
@@ -171,32 +174,12 @@
                      return;
                  }
                  let key = (notification.turn_id, id);
---- a/codex-rs/tui/src/chatwidget/constructor.rs
-+++ b/codex-rs/tui/src/chatwidget/constructor.rs
-@@ -23,6 +23,7 @@
-     }
-
-     pub(crate) fn park_view(&mut self, key: crate::backend_id::ThreadKey) {
-+        self.bottom_pane.clear_tab_prediction();
-         self.view_id().set_parked_key(Some(key));
-         if let Some(welcome) = &mut self.model_welcome {
-             welcome.park();
 --- a/codex-rs/tui/src/bottom_pane/mod.rs
 +++ b/codex-rs/tui/src/bottom_pane/mod.rs
-@@ -829,6 +829,7 @@
+@@ -1969,6 +1969,29 @@
+         }
      }
 
-     fn push_view(&mut self, view: Box<dyn BottomPaneView>) {
-+        self.clear_tab_prediction();
-         if self.key_chord_pending {
-             self.cancel_vim_count();
-         }
-@@ -1967,6 +1968,25 @@
-             status.update_inline_message(self.unified_exec_footer.summary_text());
-             status.update_hook_status_message(self.hook_status_message.clone());
-         }
-+    }
-+
 +    pub(crate) fn start_tab_prediction(
 +        &mut self,
 +        thread_id: codex_protocol::ThreadId,
@@ -208,15 +191,21 @@
 +        }
 +    }
 +
++    pub(crate) fn release_tab_prediction(&mut self, turn_id: &str) -> bool {
++        self.composer.release_tab_prediction(turn_id)
++    }
++
 +    pub(crate) fn finish_tab_prediction(&mut self, id: uuid::Uuid, text: Option<String>) -> bool {
 +        self.composer.finish_tab_prediction(id, text)
 +    }
 +
 +    pub(crate) fn clear_tab_prediction(&mut self) {
 +        self.composer.clear_tab_prediction();
-     }
-
++    }
++
      pub(crate) fn composer_is_empty(&self) -> bool {
+         self.composer.is_empty()
+     }
 --- a/codex-rs/tui/src/bottom_pane/chat_composer.rs
 +++ b/codex-rs/tui/src/bottom_pane/chat_composer.rs
 @@ -5,6 +5,12 @@
@@ -226,13 +215,88 @@
 +//!
 +//! A final answer can start one prediction before the turn finishes. Only successful
 +//! completion releases it, or starts it if the stream had no final-answer phase.
-+//! The suggestion stays a placeholder on an idle, empty draft. Plain Tab copies it into
-+//! the editable buffer without submitting. Input, paste, another task, and parking the
-+//! view drop the pending request or visible suggestion. Normal Tab bindings then apply.
++//! Each retained view keeps its own prediction while typing, pasting or switching views.
++//! An empty draft reveals the unused suggestion. Plain Tab consumes only its text and never
++//! submits or queues a draft. Completion popups and history search keep their own keys.
  //!
  //! It edits [`TextArea`] and attachments, routes popup keys, makes completed slash commands atomic,
  //! and handles Enter/newlines. It shows Luna Reserve's yellow arrow and detects unbracketed paste
-@@ -666,7 +672,18 @@
+@@ -105,8 +111,8 @@
+ //! records the first-line `/name` token and keeps the popup closed while that token is unchanged.
+ //! Editing the command token clears the dismissal and allows the popup to reopen.
+ //! Changes to pet availability refresh an open command popup without selecting a different command.
+-//! Tab completes a unique shutdown prefix with the usual trailing space, so the next Tab
+-//! submits or queues the command. Enter on an unhighlighted partial match leaves the draft intact.
++//! Tab completes a unique shutdown prefix with the usual trailing space. Another Tab leaves
++//! it editable. Enter on an unhighlighted partial match leaves the draft intact.
+ //! When completion preserves draft text after a shutdown name, popup Enter keeps it editable.
+ //! Slash argument completion revalidates the live token before Tab replaces it; restricted
+ //! command dispatch dismisses completion immediately when it clears the draft.
+@@ -164,8 +170,7 @@
+ //! # Submission and Prompt Expansion
+ //!
+ //! Multiline pastes continue blockquote prefixes.
+-//! `Enter` submits immediately. `Tab` requests queuing while a task is running; if no task is
+-//! running, `Tab` submits just like Enter so input is never dropped.
++//! `Enter` submits immediately. A separately bound queue shortcut can still queue drafts.
+ //! Submit and queue bindings act only on fresh key presses; repeated events are consumed so a held
+ //! key cannot dispatch a preserved draft after another input layer closes.
+ //! Vim Replace shares Insert's composer actions; only textarea editing differs.
+@@ -194,7 +199,7 @@
+ //! # Parent-Owned Thread Mode
+ //!
+ //! Parent-owned subagent threads keep the draft editable while blocking agent-directed submission.
+-//! On the `Enter` and `Tab` submission paths, normal prompts, disallowed slash commands, and `!`
++//! On submit and queue paths, normal prompts, disallowed slash commands, and `!`
+ //! shell commands return `ParentOwnedInputBlocked` without clearing the draft. Bare local and
+ //! navigation slash commands remain available so users can leave or manage the view.
+ //! Exports and local display commands (`/title` and `/statusline`) also accept arguments.
+@@ -315,8 +320,8 @@
+ //!   input to either buffer it or insert normally.
+ //! - [`ChatComposer::handle_non_ascii_char`]: handles the non-ASCII/IME path without holding the
+ //!   first char, while still allowing paste detection via retro-capture.
+-//! - Unmodified Tab joins detected bursts, including short Unicode prefixes, before popup dispatch.
+-//!   Expired bursts are flushed first so manual Tab keeps its normal shortcut behavior.
++//! - Plain Tab in the main editor is a prediction key, even during buffered typing.
++//!   Explicit paste events retain tabs. Embedded editors can also accept raw paste tabs.
+ //! - [`ChatComposer::flush_paste_burst_if_due`]/[`ChatComposer::handle_paste_burst_flush`]: called
+ //!   from UI ticks to display a burst while preserving its Enter deadline, or to insert a
+ //!   held single character. Explicit paste events (terminal or clipboard) use
+@@ -619,6 +624,8 @@
+ /// Shared composer behavior; defaults match the main chat input.
+ #[derive(Clone, Copy, Debug)]
+ pub(crate) struct ChatComposerConfig {
++    /// Reserve plain Tab for suggestions in chat, leaving embedded answer editors unchanged.
++    pub(crate) tab_accepts_prediction: bool,
+     /// Whether command/file/skill popups are allowed to appear.
+     pub(crate) popups_enabled: bool,
+     /// Whether `/...` input is parsed and dispatched as slash commands.
+@@ -638,6 +645,7 @@
+ impl Default for ChatComposerConfig {
+     fn default() -> Self {
+         Self {
++            tab_accepts_prediction: true,
+             popups_enabled: true,
+             slash_commands_enabled: true,
+             shell_commands_enabled: true,
+@@ -651,9 +659,16 @@
+ }
+
+ impl ChatComposerConfig {
++    fn queue_hint(self, keymap: &RuntimeKeymap) -> Option<ShortcutHint> {
++        keymap
++            .primary_hint(KeymapContext::Composer, "queue")
++            .filter(|key| !self.tab_accepts_prediction || !key.is_press(KeyCode::Tab.into()))
++    }
++
+     /// Text answers support Markdown, without popups, commands, or image attachments.
+     pub(crate) const fn plain_text() -> Self {
+         Self {
++            tab_accepts_prediction: false,
+             popups_enabled: false,
+             slash_commands_enabled: false,
+             shell_commands_enabled: false,
+@@ -666,7 +681,18 @@
      }
  }
 
@@ -251,7 +315,16 @@
      draft: DraftState,
      popups: PopupState,
      pub(super) picker_usage: PickerUsage,
-@@ -857,6 +874,9 @@
+@@ -830,7 +856,7 @@
+                     use_shift_enter_hint,
+                 )
+                 .map(ShortcutHint::from),
+-                queue_key: default_keymap.primary_hint(KeymapContext::Composer, "queue"),
++                queue_key: config.queue_hint(&default_keymap),
+                 toggle_shortcuts_key: default_keymap
+                     .primary_hint(KeymapContext::Composer, "toggle_shortcuts"),
+                 shortcut_guide_keys: super::shortcut_overlay::ShortcutGuideKeys::from_keymap(
+@@ -857,6 +883,9 @@
              luna_reserve_active: false,
              attachments: AttachmentState::default(),
              placeholder_text,
@@ -261,15 +334,16 @@
              blocks_direct_input: false,
              is_task_running: false,
              persistent_turn: false,
-@@ -1629,6 +1649,7 @@
-         mention_bindings: Vec<MentionBinding>,
-         command_prefix: CommandPrefixHandling,
-     ) {
-+        self.clear_tab_prediction();
-         if !self.sparkle.history_preview {
-             if local_image_paths.is_empty() {
-                 self.note_sparkle_replaced_text(&text);
-@@ -2054,6 +2075,79 @@
+@@ -1141,7 +1170,7 @@
+                 )
+                 .map(ShortcutHint::from),
+             };
+-        self.footer.queue_key = keymap.primary_hint(KeymapContext::Composer, "queue");
++        self.footer.queue_key = self.config.queue_hint(keymap);
+         self.footer.toggle_shortcuts_key =
+             keymap.primary_hint(KeymapContext::Composer, "toggle_shortcuts");
+         self.footer.shortcut_guide_keys = super::shortcut_overlay::ShortcutGuideKeys::from_keymap(
+@@ -2054,6 +2083,86 @@
          }
      }
 
@@ -297,11 +371,11 @@
 +        if !self.can_sample_draft() || (!in_progress && self.is_task_running) {
 +            return;
 +        }
-+        self.tab_prediction_released = !in_progress;
 +        // Keep the turn ID even after cancellation so completion cannot request a second sample.
 +        if self.tab_prediction_turn.as_deref() == Some(turn_id.as_str()) {
 +            return;
 +        }
++        self.tab_prediction_released = !in_progress;
 +        self.tab_prediction_turn = Some(turn_id.clone());
 +        let id = uuid::Uuid::new_v4();
 +        let cancel = tokio_util::sync::CancellationToken::new();
@@ -318,6 +392,14 @@
 +        });
 +    }
 +
++    pub(super) fn release_tab_prediction(&mut self, turn_id: &str) -> bool {
++        if self.tab_prediction_turn.as_deref() != Some(turn_id) {
++            return false;
++        }
++        self.tab_prediction_released = true;
++        true
++    }
++
 +    pub(super) fn finish_tab_prediction(&mut self, id: uuid::Uuid, text: Option<String>) -> bool {
 +        if !matches!(
 +            &self.tab_prediction,
@@ -329,8 +411,7 @@
 +        let Some(text) = text.as_deref().map(str::trim) else {
 +            return false;
 +        };
-+        if !self.can_sample_draft()
-+            || text.is_empty()
++        if text.is_empty()
 +            || text == "<none>"
 +            || text.starts_with(['!', '/'])
 +            || text.chars().any(char::is_control)
@@ -349,24 +430,45 @@
      /// Handle a key event coming from the main UI.
      pub fn handle_key_event(&mut self, key_event: KeyEvent) -> (InputResult, bool) {
          self.set_restricted_input_mode(/*mode*/ None);
-@@ -2063,6 +2157,16 @@
-
-         if matches!(key_event.kind, KeyEventKind::Release) {
-             return (InputResult::None, false);
-+        }
-+
-+        if let Some(TabPrediction::Ready(text)) = self.tab_prediction.take()
-+            && key_event.kind == KeyEventKind::Press
-+            && key_event.code == KeyCode::Tab
-+            && key_event.modifiers.is_empty()
-+            && self.can_predict()
-+        {
-+            self.insert_str(&text);
-+            return (InputResult::None, true);
+@@ -2062,6 +2171,24 @@
          }
 
-         let is_char = matches!(key_event.code, KeyCode::Char(_));
-@@ -4555,6 +4659,9 @@
+         if matches!(key_event.kind, KeyEventKind::Release) {
++            return (InputResult::None, false);
++        }
++
++        if self.config.tab_accepts_prediction
++            && key_event.code == KeyCode::Tab
++            && key_event.modifiers.is_empty()
++            && !self.popups.active()
++            && self.history_search.is_none()
++        {
++            if key_event.kind == KeyEventKind::Press
++                && self.can_predict()
++                && let Some(TabPrediction::Ready(text)) = &self.tab_prediction
++            {
++                let text = text.clone();
++                self.clear_tab_prediction();
++                self.insert_str(&text);
++                return (InputResult::None, true);
++            }
+             return (InputResult::None, false);
+         }
+
+@@ -2137,6 +2264,12 @@
+             ActivePopup::MentionV2(_) => self.handle_key_event_with_mentions_v2_popup(key_event),
+             ActivePopup::None => self.handle_key_event_without_popup(key_event),
+         };
++        if matches!(
++            &result.0,
++            InputResult::Submitted { .. } | InputResult::Queued { .. }
++        ) {
++            self.clear_tab_prediction();
++        }
+         self.reset_vim_mode_after_successful_dispatch(&result.0);
+         // Update (or hide/show) popup after processing the key.
+         self.sync_popups();
+@@ -4555,6 +4688,9 @@
      }
 
      pub fn set_task_running(&mut self, running: bool) {
@@ -376,22 +478,94 @@
          self.is_task_running = running;
      }
 
-@@ -4988,7 +5095,10 @@
+@@ -4988,7 +5124,12 @@
          }
          if !options.unfocused && (!self.draft.input_enabled || textarea_is_empty) {
              let text = if self.draft.input_enabled {
 -                self.placeholder_text.as_str().to_string()
 +                match &self.tab_prediction {
-+                    Some(TabPrediction::Ready(text)) if self.can_predict() => format!("{text}  Tab ↹"),
++                    Some(TabPrediction::Ready(text)) if self.can_predict() => {
++                        format!("{text} —— ↹ Tab")
++                    }
 +                    _ => self.placeholder_text.clone(),
 +                }
              } else {
                  self.draft
                      .input_disabled_placeholder
-@@ -10211,6 +10321,96 @@
+@@ -9808,11 +9949,7 @@
      }
 
      #[test]
+-    fn tab_queues_slash_led_prompts_while_task_running_without_validation() {
+-        use crossterm::event::KeyCode;
+-        use crossterm::event::KeyEvent;
+-        use crossterm::event::KeyModifiers;
+-
++    fn queue_key_handles_slash_led_prompts_while_task_running_without_validation() {
+         fn assert_queued_slash(input: &str) {
+             let (tx, mut rx) = unbounded_channel::<AppEvent>();
+             let sender = AppEventSender::new(tx);
+@@ -9826,8 +9963,7 @@
+             composer.set_task_running(/*running*/ true);
+             composer.draft.textarea.set_text_clearing_elements(input);
+
+-            let (result, _needs_redraw) =
+-                composer.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
++            let (result, _needs_redraw) = composer.handle_queue_key();
+
+             match result {
+                 InputResult::Queued {
+@@ -9953,11 +10089,7 @@
+     }
+
+     #[test]
+-    fn tab_queues_leading_space_slash_as_plain_text_while_task_running() {
+-        use crossterm::event::KeyCode;
+-        use crossterm::event::KeyEvent;
+-        use crossterm::event::KeyModifiers;
+-
++    fn queue_key_handles_leading_space_slash_as_plain_text_while_task_running() {
+         let (tx, _rx) = unbounded_channel::<AppEvent>();
+         let sender = AppEventSender::new(tx);
+         let mut composer = ChatComposer::new(
+@@ -9973,8 +10105,7 @@
+             .textarea
+             .set_text_clearing_elements(" /does-not-exist");
+
+-        let (result, _needs_redraw) =
+-            composer.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
++        let (result, _needs_redraw) = composer.handle_queue_key();
+
+         match result {
+             InputResult::Queued { text, action, .. } => {
+@@ -9986,11 +10117,7 @@
+     }
+
+     #[test]
+-    fn tab_queues_bang_shell_prompts_while_task_running_without_execution() {
+-        use crossterm::event::KeyCode;
+-        use crossterm::event::KeyEvent;
+-        use crossterm::event::KeyModifiers;
+-
++    fn queue_key_handles_bang_shell_prompts_while_task_running_without_execution() {
+         fn assert_queued_bang_input(
+             input: &str,
+             expected_text: &str,
+@@ -10008,8 +10135,7 @@
+             composer.set_task_running(/*running*/ true);
+             composer.handle_paste(input.to_owned());
+
+-            let (result, _needs_redraw) =
+-                composer.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
++            let (result, _needs_redraw) = composer.handle_queue_key();
+
+             match result {
+                 InputResult::Queued {
+@@ -10211,7 +10337,153 @@
+     }
+
+     #[test]
+-    fn tab_submits_when_no_task_running() {
 +    fn early_prediction_waits_for_completion_and_is_not_requested_twice() {
 +        let (mut composer, mut rx) = new_test_composer();
 +        let thread = codex_protocol::ThreadId::new();
@@ -411,8 +585,13 @@
 +        assert!(!composer.can_predict());
 +        composer.set_task_running(false);
 +        assert!(!composer.can_predict());
-+        composer.start_tab_prediction(thread, "turn".into(), false);
-+        assert!(rx.try_recv().is_err());
++        composer.insert_str("草稿");
++        assert!(!composer.release_tab_prediction("other"));
++        assert!(composer.release_tab_prediction("turn"));
++        assert!(!composer.can_predict());
++        assert_eq!(composer.clear_for_ctrl_c().as_deref(), Some("草稿"));
++        assert!(!std::iter::from_fn(|| rx.try_recv().ok())
++            .any(|event| matches!(event, AppEvent::StartTabPrediction { .. })));
 +        composer.handle_key_event(KeyCode::Tab.into());
 +        assert_eq!(composer.current_text(), "继续");
 +    }
@@ -446,23 +625,74 @@
 +        let (result, redraw) = composer.handle_key_event(KeyCode::Tab.into());
 +        assert!(redraw && matches!(result, InputResult::None));
 +        assert_eq!(composer.current_text(), "继续看看");
++        assert_eq!(
++            composer.handle_key_event(KeyCode::Tab.into()).0,
++            InputResult::None
++        );
 +        composer.insert_str("吧");
 +        let (result, _) = composer.handle_key_event(KeyCode::Enter.into());
 +        assert!(matches!(result, InputResult::Submitted { text, .. } if text == "继续看看吧"));
 +    }
 +
 +    #[test]
-+    fn tab_prediction_cancels_on_input_and_ignores_late_results() {
++    fn tab_prediction_survives_edits_until_accepted() {
++        let shows_hint = |composer: &ChatComposer| {
++            let area = Rect::new(0, 0, 60, 6);
++            let mut buffer = Buffer::empty(area);
++            composer.render(area, &mut buffer);
++            buffer
++                .content
++                .iter()
++                .map(|cell| cell.symbol())
++                .collect::<String>()
++                .contains("—— ↹ Tab")
++        };
 +        let (mut composer, mut rx) = new_test_composer();
 +        composer.start_tab_prediction(codex_protocol::ThreadId::new(), "turn".into(), false);
 +        let AppEvent::StartTabPrediction { id, cancel, .. } = rx.try_recv().unwrap() else {
 +            panic!("missing sample request");
 +        };
 +        composer.handle_key_event(KeyCode::Char('a').into());
-+        assert!(cancel.is_cancelled());
-+        assert!(!composer.finish_tab_prediction(id, Some("stale".into())));
++        composer.handle_key_event(KeyCode::Tab.into());
++        assert!(!cancel.is_cancelled());
++        assert!(composer.finish_tab_prediction(id, Some("继续".into())));
 +        composer.flush_pending_input();
++        assert!(!shows_hint(&composer));
++        assert_eq!(
++            composer.handle_key_event(KeyCode::Tab.into()).0,
++            InputResult::None
++        );
 +        assert_eq!(composer.current_text(), "a");
++        composer.handle_key_event(KeyCode::Backspace.into());
++        assert!(shows_hint(&composer));
++        composer.handle_paste("草稿".into());
++        assert!(!shows_hint(&composer));
++        assert_eq!(composer.clear_for_ctrl_c().as_deref(), Some("草稿"));
++        composer.handle_key_event(KeyCode::Tab.into());
++        assert_eq!(composer.current_text(), "继续");
++        assert_eq!(composer.clear_for_ctrl_c().as_deref(), Some("继续"));
++        composer.handle_key_event(KeyCode::Tab.into());
++        assert!(composer.is_empty());
++        assert!(!shows_hint(&composer));
++        assert!(!std::iter::from_fn(|| rx.try_recv().ok())
++            .any(|event| matches!(event, AppEvent::StartTabPrediction { .. })));
++    }
++
++    #[test]
++    fn tab_never_queues_or_steers_a_nonempty_chat_draft() {
++        for text in [" ", "\n", "!echo hi", "draft", "a\tb"] {
++            let (mut composer, _rx) = new_test_composer();
++            composer.set_task_running(true);
++            composer.handle_paste(text.into());
++            for persistent in [false, true] {
++                composer.persistent_turn = persistent;
++                assert_eq!(
++                    composer.handle_key_event(KeyCode::Tab.into()).0,
++                    InputResult::None
++                );
++                assert_eq!(composer.current_text(), text);
++            }
++        }
 +    }
 +
 +    #[test]
@@ -482,36 +712,49 @@
 +    }
 +
 +    #[test]
-     fn tab_submits_when_no_task_running() {
++    fn tab_keeps_an_idle_draft() {
          use crossterm::event::KeyCode;
          use crossterm::event::KeyEvent;
---- a/codex-rs/tui/src/bottom_pane/chat_composer/paste_input.rs
-+++ b/codex-rs/tui/src/bottom_pane/chat_composer/paste_input.rs
-@@ -84,6 +84,7 @@
+         use crossterm::event::KeyModifiers;
+@@ -10231,11 +10503,8 @@
+         let (result, _needs_redraw) =
+             composer.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+
+-        assert!(matches!(
+-            result,
+-            InputResult::Submitted { ref text, .. } if text == "hi"
+-        ));
+-        assert!(composer.draft.textarea.is_empty());
++        assert_eq!(result, InputResult::None);
++        assert_eq!(composer.current_text(), "hi");
      }
 
-     pub(crate) fn insert_str(&mut self, text: &str) {
-+        self.clear_tab_prediction();
-         self.insert_str_at_target(
-             self.draft.textarea.edit_target(),
-             text,
-@@ -168,6 +169,7 @@
-
-     /// Classify an explicit paste before integrating text shared with the buffered key path.
-     pub fn handle_paste(&mut self, pasted: String) -> bool {
-+        self.clear_tab_prediction();
-         self.flush_pending_paste_burst();
-         if self.draft.textarea.keymap_context() == crate::keymap::KeymapContext::VimNormal {
-             self.cancel_vim_count();
+     #[test]
 --- a/codex-rs/tui/src/chatwidget/tests/composer_submission.rs
 +++ b/codex-rs/tui/src/chatwidget/tests/composer_submission.rs
-@@ -13,6 +13,24 @@
+@@ -13,6 +13,42 @@
  use codex_protocol::permissions::NetworkSandboxPolicy;
  use pretty_assertions::assert_eq;
  use std::collections::VecDeque;
 +
++impl ChatWidget {
++    pub(crate) fn press_queue_shortcut(&mut self) {
++        if self.bottom_pane.completion_can_yield_focus()
++            && !self.bottom_pane.no_modal_or_popup_active()
++        {
++            self.handle_key_event(KeyCode::Esc.into());
++        }
++        let original = self.bottom_pane.keymap().clone();
++        let mut keymap = original.clone();
++        keymap.composer.queue = vec![crate::key_hint::ctrl(KeyCode::Tab)];
++        self.bottom_pane.set_keymap_bindings(&keymap);
++        self.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL));
++        self.bottom_pane.set_keymap_bindings(&original);
++    }
++}
++
 +#[tokio::test]
-+async fn parking_a_thread_cancels_its_prediction_and_rejects_late_text() {
++async fn parked_thread_keeps_its_prediction_until_tab() {
 +    let (mut chat, mut events, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
 +    let thread_id = ThreadId::new();
 +    chat.thread_id = Some(thread_id);
@@ -523,10 +766,624 @@
 +        })
 +        .expect("missing sample request");
 +    chat.leave_focus(crate::backend_id::BackendId::new().thread(thread_id));
-+    assert!(cancel.is_cancelled());
++    assert!(!cancel.is_cancelled());
++    assert!(chat.bottom_pane.finish_tab_prediction(id, Some("继续".into())));
 +    chat.view_id().set_parked_key(None);
-+    assert!(!chat.bottom_pane.finish_tab_prediction(id, Some("stale".into())));
++    chat.handle_key_event(KeyCode::Tab.into());
++    assert_eq!(chat.bottom_pane.composer_text(), "继续");
 +}
 
  #[tokio::test]
  async fn cloud_recovery_fills_an_earlier_gap_without_replacing_the_active_copy() {
+@@ -277,7 +313,7 @@
+                 tokio_util::task::AbortOnDropHandle::new(tokio::spawn(std::future::pending())),
+             ));
+             chat.apply_external_edit("Queued behind the live turn".into());
+-            chat.handle_key_event(KeyCode::Tab.into());
++            chat.press_queue_shortcut();
+             assert_eq!(
+                 chat.queued_user_message_texts(),
+                 ["next prompt", "Queued behind the live turn"]
+@@ -527,7 +563,11 @@
+             make_chatwidget_manual(/*model_override*/ None).await;
+         chat.dot_room = Some("review-room".into());
+         let text = paste_hidden_shell_payload(&mut chat);
+-        chat.handle_key_event(KeyEvent::from(key));
++        if key == KeyCode::Tab {
++            chat.handle_key_event(KeyCode::Tab.into());
++            assert!(!chat.bottom_pane.composer_text().is_empty());
++        }
++        chat.handle_key_event(KeyCode::Enter.into());
+         let sends = std::iter::from_fn(|| events.try_recv().ok())
+             .filter_map(|e| match e {
+                 AppEvent::Dot(crate::dot::Event::Send {
+@@ -727,14 +767,17 @@
+
+ #[tokio::test]
+ async fn hidden_shell_paste_queued_during_turn_submits_literal_prompt() {
+-    for key in [KeyCode::Tab, KeyCode::Enter] {
++    for queue in [true, false] {
+         let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+         chat.thread_id = Some(ThreadId::new());
+         handle_turn_started(&mut chat, "turn-1");
+         let payload = paste_hidden_shell_payload(&mut chat);
+
+-        chat.handle_key_event(KeyEvent::new(key, KeyModifiers::NONE));
+-        if key == KeyCode::Tab {
++        if !queue {
++            chat.handle_key_event(KeyCode::Enter.into());
++        }
++        if queue {
++            chat.press_queue_shortcut();
+             assert_chatwidget_snapshot!(
+                 "hidden_shell_paste_queued_preview",
+                 normalize_snapshot_paths(render_bottom_popup(&chat, /*width*/ 80))
+@@ -754,7 +797,7 @@
+     handle_turn_started(&mut chat, "turn-1");
+     let payload = paste_hidden_shell_payload(&mut chat);
+
+-    chat.handle_key_event(KeyEvent::from(KeyCode::Tab));
++    chat.press_queue_shortcut();
+     chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+     handle_turn_completed(&mut chat, "turn-1", /*duration_ms*/ None);
+@@ -769,7 +812,7 @@
+     handle_turn_started(&mut chat, "turn-1");
+     let payload = paste_hidden_shell_payload(&mut chat);
+
+-    chat.handle_key_event(KeyEvent::from(KeyCode::Tab));
++    chat.press_queue_shortcut();
+     chat.on_interrupted_turn(TurnAbortReason::Interrupted);
+     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+
+@@ -821,7 +864,7 @@
+     let model = chat.current_model().to_string();
+     handle_turn_started(&mut chat, "turn-1");
+     let payload = paste_hidden_shell_payload(&mut chat);
+-    chat.handle_key_event(KeyEvent::from(KeyCode::Tab));
++    chat.press_queue_shortcut();
+     let draft_payload = format!("draft {}", "y".repeat(1000));
+     chat.handle_paste(draft_payload.clone());
+     chat.set_model("");
+@@ -3271,7 +3314,7 @@
+         assert_eq!(chat.bottom_pane.composer_text(), "repeat me");
+
+         // Queue the prompt while the task is running.
+-        chat.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
++        chat.press_queue_shortcut();
+     }
+
+     assert_eq!(chat.input_queue.queued_user_messages.len(), 3);
+--- a/codex-rs/tui/src/app/tests/background_exit_tests.rs
++++ b/codex-rs/tui/src/app/tests/background_exit_tests.rs
+@@ -719,8 +719,7 @@
+     prepare_running_local_daemon(&mut app)?;
+     app.chat_widget
+         .apply_external_edit("queued follow-up".to_string());
+-    app.chat_widget
+-        .handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
++    app.chat_widget.press_queue_shortcut();
+     assert_eq!(
+         app.chat_widget.queued_user_message_texts(),
+         vec!["queued follow-up".to_string()]
+--- a/codex-rs/tui/src/app/tests/buffered_replay.rs
++++ b/codex-rs/tui/src/app/tests/buffered_replay.rs
+@@ -692,7 +692,7 @@
+     store.push_notification_ref(&started);
+     before_switch.handle_server_notification(started, /*replay_kind*/ None);
+     before_switch.apply_external_edit("follow-up".to_string());
+-    before_switch.handle_key_event(KeyEvent::from(KeyCode::Tab));
++    before_switch.press_queue_shortcut();
+     store.input_state = before_switch.capture_thread_input_state();
+     store.push_notification(agent_message_delta_notification(
+         thread_id, "running", "answer", "Working",
+@@ -778,8 +778,7 @@
+     app.chat_widget
+         .set_queue_autosend_suppressed(/*suppressed*/ true);
+     app.chat_widget.insert_str("keep queued");
+-    app.chat_widget
+-        .handle_key_event(KeyEvent::from(KeyCode::Tab));
++    app.chat_widget.press_queue_shortcut();
+     app.chat_widget
+         .restore_user_message_to_composer("keep draft".into());
+     let saved_input = app.chat_widget.capture_thread_input_state();
+--- a/codex-rs/tui/src/app/tests/new_session_tests.rs
++++ b/codex-rs/tui/src/app/tests/new_session_tests.rs
+@@ -2805,7 +2805,7 @@
+     );
+     app.chat_widget
+         .apply_external_edit("queued follow-up".into());
+-    app.chat_widget.handle_key_event(KeyCode::Tab.into());
++    app.chat_widget.press_queue_shortcut();
+     app.chat_widget.apply_external_edit("source draft".into());
+     app.enqueue_thread_notification(
+         source,
+@@ -2900,7 +2900,7 @@
+     );
+     app.chat_widget
+         .apply_external_edit("queued follow-up".into());
+-    app.chat_widget.handle_key_event(KeyCode::Tab.into());
++    app.chat_widget.press_queue_shortcut();
+     app.chat_widget
+         .apply_external_edit("Keep this draft".into());
+     app.chat_widget
+--- a/codex-rs/tui/src/app/tests/permission_selection_tests.rs
++++ b/codex-rs/tui/src/app/tests/permission_selection_tests.rs
+@@ -112,7 +112,7 @@
+     for text in ["/permissions", "after permissions"] {
+         app.chat_widget
+             .restore_user_message_to_composer(text.into());
+-        app.chat_widget.handle_key_event(KeyCode::Tab.into());
++        app.chat_widget.press_queue_shortcut();
+     }
+     app.chat_widget.handle_server_notification(
+         turn_completed_notification(thread_id, "turn-1", TurnStatus::Completed),
+--- a/codex-rs/tui/src/app/tests/session_lifecycle_requests.rs
++++ b/codex-rs/tui/src/app/tests/session_lifecycle_requests.rs
+@@ -902,7 +902,7 @@
+         tokio::time::pause();
+         if local_interrupt {
+             app.chat_widget.apply_external_edit("Before Esc".into());
+-            app.chat_widget.handle_key_event(KeyCode::Tab.into());
++            app.chat_widget.press_queue_shortcut();
+         }
+         if local_interrupt || long_steer {
+             app.chat_widget.handle_key_event(KeyCode::Esc.into());
+@@ -3769,7 +3769,7 @@
+         let (client_id, input) = (Some(client_user_message_id.clone()), items.clone());
+         if review_active {
+             app.chat_widget.apply_external_edit("second".into());
+-            app.chat_widget.handle_key_event(KeyCode::Tab.into());
++            app.chat_widget.press_queue_shortcut();
+         }
+
+         let (client, mut commands, _server_events) =
+@@ -3882,7 +3882,7 @@
+             /*replay_kind*/ None,
+         );
+         app.chat_widget.apply_external_edit("queued draft".into());
+-        app.chat_widget.handle_key_event(KeyCode::Tab.into());
++        app.chat_widget.press_queue_shortcut();
+         app.chat_widget.handle_server_notification(
+             turn_completed_notification(id, "before-queue", TurnStatus::Completed),
+             /*replay_kind*/ None,
+--- a/codex-rs/tui/src/app/tests/turn_submission.rs
++++ b/codex-rs/tui/src/app/tests/turn_submission.rs
+@@ -12,7 +12,7 @@
+ use pretty_assertions::assert_eq;
+
+ #[tokio::test]
+-async fn cloud_admission_keeps_tab_input_queued_until_the_admitted_turn_finishes() {
++async fn cloud_admission_keeps_input_queued_until_the_admitted_turn_finishes() {
+     use crate::app_command::CloudSubmissionIntent;
+     use crate::app_server_session::user_message_submission::UserMessageAdmission;
+
+@@ -30,7 +30,7 @@
+             /*replay_kind*/ None,
+         );
+         chat.apply_external_edit("queued draft".into());
+-        chat.handle_key_event(KeyEvent::from(KeyCode::Tab));
++        chat.press_queue_shortcut();
+         chat.apply_external_edit("enter input".into());
+         chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+         let mut turns = std::iter::from_fn(|| ops.try_recv().ok())
+@@ -51,7 +51,7 @@
+         assert_eq!(chat.queued_user_message_texts(), ["queued draft"]);
+         assert!(turns.next().is_none());
+         chat.apply_external_edit("another draft".into());
+-        chat.handle_key_event(KeyEvent::from(KeyCode::Tab));
++        chat.press_queue_shortcut();
+         assert_eq!(
+             chat.queued_user_message_texts(),
+             ["queued draft", "another draft"]
+--- a/codex-rs/tui/src/app/tests/unavailable_commands_tests.rs
++++ b/codex-rs/tui/src/app/tests/unavailable_commands_tests.rs
+@@ -72,7 +72,7 @@
+     app.chat_widget.handle_key_event(KeyCode::Enter.into());
+     app.chat_widget
+         .restore_user_message_to_composer("keep queued input".into());
+-    app.chat_widget.handle_key_event(KeyCode::Tab.into());
++    app.chat_widget.press_queue_shortcut();
+     assert_eq!(
+         app.chat_widget.queued_user_message_texts(),
+         vec!["keep queued input"]
+--- a/codex-rs/tui/src/app/view_routing.rs
++++ b/codex-rs/tui/src/app/view_routing.rs
+@@ -256,6 +256,9 @@
+     fn apply_background_event(&mut self, tui: &tui::Tui, event: AppEvent) {
+         let mut output = HistoryOutput::for_view(tui, self);
+         match event {
++            AppEvent::TabPredictionReady { id, text } => {
++                self.chat_widget.finish_tab_prediction(id, text);
++            }
+             AppEvent::InsertHistoryCell(cell) => self.insert_history_cell(&mut output, cell),
+             AppEvent::CommitRealtimeTranscriptHistory => {
+                 for cell in self.chat_widget.take_realtime_transcript_history() {
+@@ -356,7 +359,8 @@
+                 return;
+             }
+             // Accepted editor work keeps its order until this same editor returns.
+-            AppEvent::FetchMcpInventory { .. }
++            AppEvent::StartTabPrediction { .. }
++            | AppEvent::FetchMcpInventory { .. }
+             | AppEvent::McpInventoryLoaded { .. }
+             | AppEvent::CheckPlugins { .. }
+             | AppEvent::PluginsChecked { .. }
+--- a/codex-rs/tui/src/bottom_pane/chat_composer/edit_history_tests.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer/edit_history_tests.rs
+@@ -961,7 +961,7 @@
+         ),
+         (
+             vec![KeyCode::Char('X'), KeyCode::Tab, KeyCode::Char('Y')],
+-            "X\tY",
++            "XY",
+         ),
+     ] {
+         let (mut composer, _receiver) = new_test_composer();
+--- a/codex-rs/tui/src/bottom_pane/chat_composer/paste_tests.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer/paste_tests.rs
+@@ -33,6 +33,7 @@
+ #[tokio::test(start_paused = true)]
+ async fn paste_burst_keeps_newlines_after_short_unicode_and_flushed_lines() {
+     let (mut composer, _rx) = new_test_composer();
++    composer.config = ChatComposerConfig::plain_text();
+     for ch in "有几个问题:".chars() {
+         composer.handle_key_event(KeyCode::Char(ch).into());
+     }
+@@ -98,20 +99,8 @@
+             }
+
+             let (result, _) = composer.handle_key_event(KeyEvent::from(KeyCode::Tab));
+-            let expected = if running {
+-                InputResult::Queued {
+-                    text: payload.trim().to_string(),
+-                    text_elements: Vec::new(),
+-                    action: QueuedInputAction::Plain,
+-                    pending_pastes: Vec::new(),
+-                }
+-            } else {
+-                InputResult::Submitted {
+-                    text: payload.trim().to_string(),
+-                    text_elements: Vec::new(),
+-                }
+-            };
+-            assert_eq!(result, expected);
++            assert_eq!(result, InputResult::None);
++            assert_eq!(composer.current_text(), payload);
+         }
+     }
+ }
+@@ -161,7 +150,7 @@
+ }
+
+ #[test]
+-fn paste_burst_expired_before_tab_still_queues() {
++fn paste_burst_expired_before_tab_remains_a_draft() {
+     let (mut composer, _rx) = new_test_composer();
+     composer.set_task_running(/*running*/ true);
+     composer.handle_input_basic_with_time(
+@@ -171,15 +160,9 @@
+
+     let (result, _) = composer.handle_key_event(KeyEvent::from(KeyCode::Tab));
+
+-    assert_eq!(
+-        result,
+-        InputResult::Queued {
+-            text: "x".to_string(),
+-            text_elements: Vec::new(),
+-            action: QueuedInputAction::Plain,
+-            pending_pastes: Vec::new(),
+-        }
+-    );
++    assert_eq!(result, InputResult::None);
++    composer.flush_pending_input();
++    assert_eq!(composer.current_text(), "x");
+ }
+
+ #[test]
+--- a/codex-rs/tui/src/bottom_pane/chat_composer/slash_input.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer/slash_input.rs
+@@ -245,7 +245,7 @@
+ impl ChatComposer {
+     pub(super) fn handle_queue_key(&mut self) -> (InputResult, bool) {
+         if self.persistent_turn && !self.queue_submissions {
+-            // Steer ordinary prompts without turning Tab into a command execution key.
++            // Steer ordinary prompts without executing commands on the queue shortcut.
+             let text = self.draft.textarea.text();
+             let slash = self.slash_input();
+             if self.is_bang_shell_command()
+@@ -390,7 +390,6 @@
+                 popup.on_composer_text_change(filter_text.clone());
+                 let items = popup.filtered_items();
+                 let selected_item = popup.selected_item();
+-                let has_selectable_item = selected_item.is_some();
+                 if let Some(selected_cmd) =
+                     selected_item.or_else(|| popup.unselected_tab_completion(&items))
+                 {
+@@ -413,15 +412,6 @@
+                         }
+                         return (InputResult::None, true);
+                     }
+-                    if selected_command_dispatches_immediately_on_tab(&selected_cmd)
+-                        && let CommandItem::Builtin(cmd) = &selected_cmd
+-                    {
+-                        self.stage_selected_slash_command_history(&selected_cmd);
+-                        self.draft.textarea.set_text_clearing_elements("");
+-                        self.draft.is_bash_mode = false;
+-                        return (InputResult::Command(*cmd), true);
+-                    }
+-
+                     if self
+                         .complete_selected_slash_command_preserving_existing_draft_tail_as_inline_args(
+                             &selected_cmd,
+@@ -443,12 +433,6 @@
+                         }
+                         return (InputResult::None, true);
+                     }
+-                }
+-                if !items.is_empty() && !has_selectable_item {
+-                    return (InputResult::None, true);
+-                }
+-                if self.is_task_running && mode == SlashPopupInputMode::Normal {
+-                    return self.handle_queue_key();
+                 }
+                 (InputResult::None, true)
+             }
+@@ -716,10 +700,6 @@
+     }
+ }
+
+-pub(super) fn selected_command_dispatches_immediately_on_tab(command: &CommandItem) -> bool {
+-    matches!(command, CommandItem::Builtin(SlashCommand::Skills))
+-}
+-
+ pub(super) fn selected_command_completion(
+     first_line: &str,
+     command: &CommandItem,
+@@ -810,6 +790,15 @@
+     }
+
+     #[test]
++    fn skills_tab_only_completes() {
++        let mut composer = composer_with_text_at_cursor("/skil", "/skil".len());
++        assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
++        assert_eq!(composer.current_text(), "/skills ");
++        assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
++        assert_eq!(composer.current_text(), "/skills ");
++    }
++
++    #[test]
+     fn shutdown_prefix_requires_completion_before_submission() {
+         let mut composer = composer_with_text_at_cursor("/q", "/q".len());
+         assert_eq!(press(&mut composer, KeyCode::Enter), InputResult::None);
+@@ -817,14 +806,16 @@
+
+         assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
+         insta::assert_snapshot!(format!("{:?}", composer.current_text()), @r#""/quit ""#);
++        assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
++        assert_eq!(composer.current_text(), "/quit ");
+         assert_eq!(
+-            press(&mut composer, KeyCode::Tab),
++            press(&mut composer, KeyCode::Enter),
+             InputResult::Command(SlashCommand::Quit)
+         );
+     }
+
+     #[test]
+-    fn second_tab_queues_completed_shutdown_command_while_running() {
++    fn second_tab_keeps_completed_shutdown_command_while_running() {
+         let mut composer = composer_with_text_at_cursor("/q", "/q".len());
+         composer.set_task_running(/*running*/ true);
+         assert_eq!(press(&mut composer, KeyCode::Enter), InputResult::None);
+@@ -832,13 +823,8 @@
+         assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
+         assert_eq!(composer.current_text(), "/quit ");
+
+-        let result = press(&mut composer, KeyCode::Tab);
+-        let InputResult::Queued { text, action, .. } = result else {
+-            panic!("expected /quit to queue, got {result:?}");
+-        };
+-        assert_eq!(text, "/quit");
+-        assert_eq!(action, QueuedInputAction::ParseSlash);
+-        assert!(composer.current_text().is_empty());
++        assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
++        assert_eq!(composer.current_text(), "/quit ");
+     }
+
+     #[test]
+@@ -847,22 +833,20 @@
+         assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
+         assert_eq!(composer.current_text(), "/quit ");
+         assert_eq!(composer.draft.textarea.cursor(), "/quit ".len());
++        assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
++        assert_eq!(composer.current_text(), "/quit ");
+         assert_eq!(
+-            press(&mut composer, KeyCode::Tab),
++            press(&mut composer, KeyCode::Enter),
+             InputResult::Command(SlashCommand::Quit)
+         );
+     }
+
+     #[test]
+-    fn tab_queues_exact_shutdown_before_trailing_space() {
++    fn tab_keeps_exact_shutdown_before_trailing_space() {
+         let mut composer = composer_with_draft_tail("/quit", " ");
+         composer.set_task_running(/*running*/ true);
+-        let result = press(&mut composer, KeyCode::Tab);
+-        let InputResult::Queued { text, action, .. } = result else {
+-            panic!("expected /quit to queue, got {result:?}");
+-        };
+-        assert_eq!(text, "/quit");
+-        assert_eq!(action, QueuedInputAction::ParseSlash);
++        assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
++        assert_eq!(composer.current_text(), "/quit ");
+     }
+
+     #[test]
+@@ -928,7 +912,7 @@
+     }
+
+     #[test]
+-    fn side_conversation_tab_queues_exact_available_match_while_task_running() {
++    fn side_conversation_tab_keeps_exact_available_match_while_task_running() {
+         let mut composer = test_composer();
+         composer.set_side_conversation_active(/*active*/ true);
+         composer.set_task_running(/*running*/ true);
+@@ -939,16 +923,8 @@
+         composer.draft.textarea.set_cursor(/*pos*/ 7);
+         composer.sync_popups();
+
+-        assert_eq!(
+-            press(&mut composer, KeyCode::Tab),
+-            InputResult::Queued {
+-                text: "/agents".to_string(),
+-                text_elements: Vec::new(),
+-                action: QueuedInputAction::ParseSlash,
+-                pending_pastes: Vec::new(),
+-            }
+-        );
+-        assert!(composer.draft.textarea.is_empty());
++        assert_eq!(press(&mut composer, KeyCode::Tab), InputResult::None);
++        assert_eq!(composer.current_text(), "/agents");
+     }
+
+     #[test]
+--- a/codex-rs/tui/src/chatwidget/tests/goal_validation.rs
++++ b/codex-rs/tui/src/chatwidget/tests/goal_validation.rs
+@@ -29,7 +29,7 @@
+ fn queue_composer_text_with_tab(chat: &mut ChatWidget, text: &str) {
+     chat.bottom_pane
+         .set_composer_text(text.to_string(), Vec::new(), Vec::new());
+-    chat.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
++    chat.press_queue_shortcut();
+ }
+
+ fn next_goal_objective(
+--- a/codex-rs/tui/src/chatwidget/tests/mcp_startup.rs
++++ b/codex-rs/tui/src/chatwidget/tests/mcp_startup.rs
+@@ -360,7 +360,7 @@
+     chat.bottom_pane
+         .set_composer_text("/resume".to_string(), Vec::new(), Vec::new());
+
+-    chat.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
++    chat.press_queue_shortcut();
+
+     assert_matches!(rx.try_recv(), Ok(AppEvent::OpenResumePicker));
+     assert_no_submit_op(&mut op_rx);
+@@ -388,7 +388,7 @@
+     handle_turn_started(&mut chat, "turn-1");
+     chat.bottom_pane
+         .set_composer_text("/compact".to_string(), Vec::new(), Vec::new());
+-    chat.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
++    chat.press_queue_shortcut();
+
+     handle_turn_completed(&mut chat, "turn-1", /*duration_ms*/ None);
+
+@@ -407,7 +407,7 @@
+     for message in ["/review", "queued follow-up"] {
+         chat.bottom_pane
+             .set_composer_text(message.to_string(), Vec::new(), Vec::new());
+-        chat.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
++        chat.press_queue_shortcut();
+     }
+     chat.bottom_pane
+         .set_composer_text("new draft".to_string(), Vec::new(), Vec::new());
+--- a/codex-rs/tui/src/chatwidget/tests/plan_mode.rs
++++ b/codex-rs/tui/src/chatwidget/tests/plan_mode.rs
+@@ -1517,7 +1517,7 @@
+     handle_turn_started(&mut chat, "turn-1");
+     let payload = paste_hidden_plan_shell_payload(&mut chat);
+
+-    chat.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
++    chat.press_queue_shortcut();
+     assert_eq!(
+         chat.input_queue
+             .queued_user_messages
+--- a/codex-rs/tui/src/chatwidget/tests/question_turn_end_tests.rs
++++ b/codex-rs/tui/src/chatwidget/tests/question_turn_end_tests.rs
+@@ -55,7 +55,7 @@
+
+             if queued {
+                 chat.on_task_started();
+-                chat.handle_key_event(KeyEvent::from(KeyCode::Tab));
++                chat.press_queue_shortcut();
+                 let queued_message = chat.input_queue.queued_user_messages.front().unwrap();
+                 assert_eq!(queued_message.text, submitted_text);
+                 assert_eq!(queued_message.action, queued_action);
+--- a/codex-rs/tui/src/chatwidget/tests/questions_tests.rs
++++ b/codex-rs/tui/src/chatwidget/tests/questions_tests.rs
+@@ -124,11 +124,12 @@
+         }
+         chat.bottom_pane
+             .set_composer_text("New prompt".into(), Vec::new(), Vec::new());
+-        chat.handle_key_event(KeyEvent::from(if queued {
+-            KeyCode::Tab
+-        } else {
+-            KeyCode::Enter
+-        }));
++        if queued {
++            chat.press_queue_shortcut();
++        }
++        if !queued {
++            chat.handle_key_event(KeyCode::Enter.into());
++        }
+
+         assert_eq!(question_count(&chat), 0);
+         if queued {
+@@ -178,7 +179,7 @@
+     chat.add_async_questions("old", &questions());
+     chat.bottom_pane
+         .set_composer_text("New prompt".into(), Vec::new(), Vec::new());
+-    chat.handle_key_event(KeyEvent::from(KeyCode::Tab));
++    chat.press_queue_shortcut();
+     assert_eq!(question_count(&chat), 0);
+
+     chat.add_async_questions("late", &questions());
+--- a/codex-rs/tui/src/chatwidget/tests/slash_commands.rs
++++ b/codex-rs/tui/src/chatwidget/tests/slash_commands.rs
+@@ -63,14 +63,14 @@
+ fn queue_composer_text_with_tab(chat: &mut ChatWidget, text: &str) {
+     chat.bottom_pane
+         .set_composer_text(text.to_string(), Vec::new(), Vec::new());
+-    chat.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
++    chat.press_queue_shortcut();
+ }
+
+ fn queue_goal_with_large_paste(chat: &mut ChatWidget, paste: String) {
+     chat.bottom_pane
+         .set_composer_text("/goal ".to_string(), Vec::new(), Vec::new());
+     chat.handle_paste(paste);
+-    chat.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
++    chat.press_queue_shortcut();
+ }
+
+ fn recall_latest_after_clearing(chat: &mut ChatWidget) -> String {
+@@ -269,7 +269,7 @@
+     chat.bottom_pane
+         .set_composer_text("/goal".into(), Vec::new(), Vec::new());
+     chat.handle_key_event(KeyCode::Esc.into());
+-    chat.handle_key_event(KeyCode::Tab.into());
++    chat.press_queue_shortcut();
+     assert_eq!(chat.queued_user_message_texts(), ["/goal"]);
+     assert_eq!(recall_latest_after_clearing(&mut chat), "/goal");
+     chat.bottom_pane
+@@ -1357,7 +1357,7 @@
+     chat.bottom_pane
+         .set_composer_text("/goal".into(), Vec::new(), Vec::new());
+     chat.handle_paste(format!(" clear{padding}"));
+-    chat.handle_key_event(KeyCode::Tab.into());
++    chat.press_queue_shortcut();
+     assert_eq!(
+         chat.input_queue.queued_user_messages[0].action,
+         QueuedInputAction::Literal
+--- a/codex-rs/tui/src/chatwidget/tests/status_and_layout.rs
++++ b/codex-rs/tui/src/chatwidget/tests/status_and_layout.rs
+@@ -2745,7 +2745,7 @@
+
+     chat.bottom_pane
+         .set_composer_text("queued submission".to_string(), Vec::new(), Vec::new());
+-    chat.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
++    chat.press_queue_shortcut();
+
+     assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
+     assert_eq!(
