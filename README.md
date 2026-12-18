@@ -5,8 +5,11 @@
 ## 已实现
 
 - **输入预测功能** 
-- **跨账号显示私有历史会话** 
+- **跨账号显示私有历史会话**
+- **中英文切换**
 
+## Fix
+- **空会话记录修复** : 修复退出钩子额外创建空会话文件的问题
 ---
 
 # Just a personal-use Codex fork
@@ -15,5 +18,9 @@
 
 ## Implemented
 
-- **Input prediction**
+- **Input prediction feature** 
 - **Cross-account display of private history sessions**
+- **Chinese/English toggle**
+
+## Fix
+- **Empty session record fix** : Fixed the issue where the exit hook additionally creates empty session files
