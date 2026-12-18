@@ -164,7 +164,8 @@ def progress():
     def report():
         endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/check-runs"
         run = os.environ["GITHUB_RUN_ID"]
-        payload = dict(name="Termux build progress", head_sha=os.environ["GITHUB_SHA"],
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        payload = dict(name="Termux build progress", head_sha=revision,
                        status="in_progress", external_id=run,
                        details_url=f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run}")
         method = "POST"

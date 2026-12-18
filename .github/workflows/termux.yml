@@ -28,13 +28,17 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
+      revision: ${{ steps.source.outputs.commit }}
       candidate: ${{ steps.plan.outputs.candidate }}
       termux: ${{ steps.plan.outputs.termux }}
       lock: ${{ steps.plan.outputs.lock }}
       v8: ${{ steps.plan.outputs.v8 }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - id: source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          # A scheduled run may have waited for another build to publish upstream.json.
+          ref: ${{ github.event_name == 'schedule' && github.ref || github.sha }}
           persist-credentials: false
       - name: Check stable Codex and Termux recipe
         id: plan
@@ -58,6 +62,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ needs.plan.outputs.revision }}
           persist-credentials: false
       - name: Check out Termux build tools
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -174,6 +179,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: ${{ needs.plan.outputs.revision }}
           persist-credentials: false
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
         with:
@@ -191,6 +197,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.plan.outputs.revision }}
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
         with:
           name: codex-aarch64
@@ -208,8 +216,8 @@ jobs:
           sha256sum "$deb" | cmp - "$deb.sha256"
           cd ..
           git fetch --no-tags origin main
-          git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
-          if ! git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- . ':(top,exclude)README.md'; then
+          git merge-base --is-ancestor HEAD FETCH_HEAD
+          if ! git diff --quiet HEAD FETCH_HEAD -- . ':(top,exclude)README.md'; then
             echo "::error::Changes outside README.md reached main during the build. Refusing to publish stale artifacts."
             exit 1
           fi
