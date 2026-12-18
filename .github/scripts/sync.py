@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -15,6 +16,11 @@ patch = b"".join(Path("patches", name).read_bytes() for name in (
     "account-switching.patch",
 ))
 recipe = Path("termux-packages/packages/codex/build.sh")
+localization = {
+    "localization.diff": Path("patches/localization.patch"),
+    "zh-CN.json": Path("locales/zh-CN.json"),
+    "localize.py": Path(".github/scripts/localize.py"),
+}
 
 
 def api(endpoint):
@@ -31,12 +37,16 @@ def plan():
     if not re.fullmatch("[0-9a-f]{40}", termux):
         sys.exit("Invalid Termux revision")
     inputs = dict(codex=version, termux=termux, patch_sha256=hashlib.sha256(patch).hexdigest())
+    inputs["build_inputs"] = {
+        str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in (*localization.values(), Path(".github/scripts/sync.py"), Path(".github/workflows/termux.yml"))
+    }
     record = Path("upstream.json")
     previous = json.loads(record.read_text()) if record.exists() else {}
     if previous and tuple(map(int, version.split("."))) < tuple(map(int, previous["codex"].split("."))):
         sys.exit("Refusing a Codex downgrade")
-    if all(previous.get(k) == v for k, v in inputs.items()) and os.environ["GITHUB_EVENT_NAME"] == "schedule":
-        print("Both upstreams and the local patches are unchanged.")
+    if all(previous.get(k) == v for k, v in inputs.items()) and os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch":
+        print("Both upstreams and all build inputs are unchanged.")
         return
     serial = previous.get("serial", 2) + 1
     source = f"https://codeload.github.com/openai/codex/tar.gz/refs/tags/{tag}"
@@ -72,6 +82,8 @@ def prepare():
                         f'TERMUX_PKG_VERSION="{version}"\nTERMUX_PKG_REVISION={suffix}')
     text = text.replace(digest, info["sha256"])
     (recipe.parent / "codex-local.diff").write_bytes(patch)
+    for name, path in localization.items():
+        shutil.copyfile(path, recipe.parent / name)
     # Keep Termux's own source patches, vendoring, build flags and package layout.
     hooks = {
         "termux_step_pre_configure() {": """termux_step_pre_configure() {
@@ -86,6 +98,22 @@ def prepare():
     __fetch_rusty_v8""",
         "\t__install_rusty_v8": '''    __install_rusty_v8
     cp -R "$TERMUX_PKG_TMPDIR/rusty_v8_prefix/." "$cache/"''',
+        "termux_step_make() {": """termux_step_make() {
+    local builder="$TERMUX_PKG_BUILDER_DIR"
+    local retry="$builder/localization-retry"
+    if [[ ! -f "$retry" ]]; then
+        (
+            cd ..
+            echo patch_conflict > "$retry"
+            patch --batch --forward --fuzz=0 -p1 < "$builder/localization.diff"
+            echo scan_failed > "$retry"
+            cp "$builder/zh-CN.json" codex-rs/tui/src/zh-CN.json
+            python3 "$builder/localize.py" scan "$builder/zh-CN.json" "$builder/localization.json"
+            echo build_failed > "$retry"
+        )
+    fi""",
+        "termux_step_make_install() {": '''termux_step_make_install() {
+    rm -f "$TERMUX_PKG_BUILDER_DIR/localization-retry"''',
     }
     for anchor, replacement in hooks.items():
         if text.splitlines().count(anchor) != 1:
@@ -96,4 +124,26 @@ def prepare():
         print(f"version={version}-{suffix}", file=out)
 
 
-{"plan": plan, "prepare": prepare}[sys.argv[1]]()
+def build():
+    command = ["./scripts/run-docker.sh", "./build-package.sh", "-a", "aarch64", "-I", "-j", "3"]
+    retry = recipe.parent / "localization-retry"
+    report = recipe.parent / "localization.json"
+    result = subprocess.run([*command, "codex"], cwd="termux-packages")
+    if result.returncode:
+        if not retry.exists():
+            result.check_returncode()
+        reason = retry.read_text().strip()
+        print(f"::warning::Localization {reason}. Rebuilding with the four feature patches only.", flush=True)
+        data = json.loads(report.read_text()) if reason == "build_failed" else dict(unmatched=[], invalid=[])
+        data.update(status="fallback", reason=reason)
+        report.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        # A fresh Termux build clears the source, target and packaging directories before extraction.
+        subprocess.run([*command, "-f", "codex"], cwd="termux-packages", check=True)
+    summary = json.loads(report.read_text())
+    for key in ("unmatched", "invalid"):
+        summary[key] = len(summary[key])
+    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        print("localization=" + json.dumps(summary), file=out)
+
+
+{"plan": plan, "prepare": prepare, "build": build}[sys.argv[1]]()

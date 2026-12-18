@@ -8,6 +8,9 @@ on:
     paths:
       - .github/workflows/termux.yml
       - .github/scripts/sync.py
+      - .github/scripts/localize.py
+      - locales/zh-CN.json
+      - patches/localization.patch
       - patches/local-history.patch
       - patches/composer-predictions.patch
       - patches/empty-session-end.patch
@@ -46,6 +49,7 @@ jobs:
     timeout-minutes: 350
     outputs:
       version: ${{ steps.recipe.outputs.version }}
+      localization: ${{ steps.compile.outputs.localization }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -97,9 +101,14 @@ jobs:
           rm "$GITHUB_WORKSPACE/.cargo-cache/termux-v8/.write-test"
 
       - name: Build V8, Codex and Code Mode host
-        working-directory: termux-packages
-        run: |
-          ./scripts/run-docker.sh ./build-package.sh -a aarch64 -I -j 3 codex
+        id: compile
+        run: python3 .github/scripts/sync.py build
+
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: localization-report
+          if-no-files-found: error
+          path: termux-packages/packages/codex/localization.json
 
       - name: Verify package and both Android executables
         working-directory: termux-packages/output
@@ -130,6 +139,26 @@ jobs:
             termux-packages/output/codex_${{ steps.recipe.outputs.version }}_aarch64.deb
             termux-packages/output/codex_${{ steps.recipe.outputs.version }}_aarch64.deb.sha256
 
+  localization-issue:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: localization-report
+      - name: Update localization issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODEX_VERSION: ${{ fromJSON(needs.plan.outputs.candidate).codex }}
+        run: python3 .github/scripts/localize.py issue localization.json
+
   publish:
     needs: [plan, build]
     runs-on: ubuntu-24.04
@@ -147,6 +176,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CANDIDATE: ${{ needs.plan.outputs.candidate }}
           VERSION: ${{ needs.build.outputs.version }}
+          LOCALIZATION: ${{ needs.build.outputs.localization }}
         run: |
           deb="codex_${VERSION}_aarch64.deb"
           cd dist
@@ -154,7 +184,8 @@ jobs:
           cd ..
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
           jq --arg version "$VERSION" --arg digest "$(cut -d' ' -f1 "dist/$deb.sha256")" \
-            '. + {package: $version, package_sha256: $digest}' <<< "$CANDIDATE" > upstream.json
+            --argjson localization "$LOCALIZATION" \
+            '. + {package: $version, package_sha256: $digest, localization: $localization}' <<< "$CANDIDATE" > upstream.json
           git add -- upstream.json
           git diff --cached --check
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \

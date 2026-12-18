@@ -1,0 +1,1096 @@
+--- /dev/null
++++ b/codex-rs/cli/src/localized_help.rs
+@@ -0,0 +1,91 @@
++use crate::MultitoolCli;
++use clap::Command;
++use clap::CommandFactory;
++use clap::builder::Resettable;
++use clap::builder::StyledStr;
++use clap::error::ErrorKind;
++use codex_tui::localization::is_chinese;
++use codex_tui::localization::tr;
++
++pub(super) fn exit(error: clap::Error) -> ! {
++    // Let clap resolve aliases, nested help and forwarded arguments before localizing.
++    if error.kind() == ErrorKind::DisplayHelp
++        && is_chinese()
++        && let Err(help) = localize(MultitoolCli::command()).try_get_matches()
++        && help.kind() == ErrorKind::DisplayHelp
++        && let Ok(text) = translate_labels(&help.render().ansi().to_string())
++    {
++        // Use clap's own stdout color policy and broken-pipe behavior.
++        let _ = Command::new("codex").override_help(text).print_help();
++        std::process::exit(error.exit_code());
++    }
++    error.exit()
++}
++
++fn localize(mut command: Command) -> Command {
++    // Initialize deferred options and built-in flags one level at a time. Command::build
++    // would expand the 'help' subtree for completions and change 'codex help help'.
++    let _ = command.render_usage();
++    let about = translated(command.get_about());
++    let long_about = translated(command.get_long_about());
++    let after_help = translated(command.get_after_help());
++    command
++        .about(about)
++        .long_about(long_about)
++        .after_help(after_help)
++        .mut_args(|arg| {
++            let help = translated(arg.get_help());
++            let long_help = translated(arg.get_long_help());
++            arg.help(help).long_help(long_help)
++        })
++        .mut_subcommands(localize)
++}
++
++fn translated(text: Option<&StyledStr>) -> Resettable<StyledStr> {
++    text.map(|text| {
++        let text = text.to_string();
++        let lines = text
++            .split('\n')
++            .map(|line| match line {
++                "" => line,
++                _ if line.starts_with("  codex ") || line.starts_with("```") => line,
++                _ => tr(line),
++            })
++            .collect::<Vec<_>>();
++        StyledStr::from(lines.join("\n"))
++    })
++    .into()
++}
++
++// clap writes these labels directly. The approval descriptions come from its typed
++// value parser, which must stay intact. Both can wrap across terminal lines.
++fn translate_labels(text: &str) -> Result<String, regex_lite::Error> {
++    let labels = [
++        "Usage:",
++        "Commands:",
++        "Arguments:",
++        "Options:",
++        "Local server options (without --remote):",
++        "Possible values:",
++        "[aliases:",
++        "possible values:",
++        "The model decides when to ask the user for approval",
++        "Never ask for user approval Execution failures are immediately returned to the model",
++    ]
++    .map(|label| regex_lite::escape(label).replace(' ', r"\s+"))
++    .join("|");
++    // Consume the whole field so values containing a label remain literal.
++    let pattern = regex_lite::Regex::new(&format!(r"(\[env:|\[default:)([^\]]*\])|{labels}"))?;
++    Ok(pattern
++        .replace_all(text, |matched: &regex_lite::Captures<'_>| {
++            if let Some(label) = matched.get(1) {
++                return format!("{}{}", tr(label.as_str()), &matched[2]);
++            }
++            tr(&matched[0]
++                .split_ascii_whitespace()
++                .collect::<Vec<_>>()
++                .join(" "))
++            .to_owned()
++        })
++        .into_owned())
++}
+--- a/codex-rs/cli/src/main.rs
++++ b/codex-rs/cli/src/main.rs
+@@ -63,6 +63,7 @@
+ #[cfg(test)]
+ #[path = "exec_server_args_tests.rs"]
+ mod exec_server_args_tests;
++mod localized_help;
+ mod marketplace_cmd;
+ mod mcp_cmd;
+ mod mcp_login;
+@@ -1152,7 +1153,7 @@
+     resume_token: Option<String>,
+ ) -> anyhow::Result<Option<impl Future<Output = anyhow::Result<()>>>> {
+     let mut cli = config_override_args::try_parse_from(std::env::args_os())
+-        .unwrap_or_else(|error| error.exit());
++        .unwrap_or_else(|error| localized_help::exit(error));
+     if (cli.interactive.cloud.enabled || cli.interactive.cloud.environment.is_some())
+         && !matches!(
+             cli.subcommand,
+--- a/codex-rs/tui/src/app/account_menu/picker.rs
++++ b/codex-rs/tui/src/app/account_menu/picker.rs
+@@ -87,7 +87,7 @@
+     fn new(sessions: Vec<AccountSession>) -> Self {
+         let rows = sessions.into_iter().enumerate().map(|(index, account)| {
+             let label = account.email.as_ref().or(account.display_name.as_ref())
+-                .cloned().unwrap_or_else(|| format!("Account {}", index + 1));
++                .cloned().unwrap_or_else(|| crate::localization::render("Account {}", &[&(index + 1)]));
+             Row { account, label, usage: None, loading: true }
+         }).collect();
+         let mut page = Self {
+@@ -344,8 +344,9 @@
+         _ => Color::Red,
+     };
+     let percent = if below_one { "<1%".into() } else { format!("{left}%") };
++    let label = crate::localization::tr(&label);
+     let mut line = Line::from(vec![
+-        Span::raw(format!("    {label:<7} ")),
++        Span::raw(format!("    {label}{} ", " ".repeat(7usize.saturating_sub(display_width(label))))),
+         Span::styled(format!("{percent:>4}"), color),
+     ]);
+     let Some(time) = reset.and_then(|ts| DateTime::from_timestamp(ts, 0)) else {
+@@ -443,7 +444,7 @@
+             SpendControlUnit::Credit => "credits",
+             SpendControlUnit::Usd => "USD",
+         };
+-        lines.push(Line::from(format!("    Monthly {}/{} {unit}", cap.used, cap.limit)));
++        lines.push(Line::from(crate::localization::render("    Monthly {}/{} {unit}", &[&cap.used, &cap.limit, &unit])));
+         if cap.limit != "unlimited" {
+             lines.push(quota_line(
+                 "left".into(), cap.remaining_percent,
+@@ -459,7 +460,7 @@
+             (_, _, true) => "Available",
+             _ => return,
+         };
+-        lines.push(Line::from(format!("    Credits {balance}")));
++        lines.push(Line::from(crate::localization::render("    Credits {balance}", &[&balance])));
+     }
+ }
+
+@@ -489,7 +490,7 @@
+             if offset > 1 {
+                 draw(y + 1, &Line::from("Login expired").red());
+             }
+-            for (i, choice) in ["Sign in again", "Sign out"].into_iter().enumerate() {
++            for (i, choice) in ["Sign in again", "Sign out"].map(crate::localization::tr).into_iter().enumerate() {
+                 let line = if (i == 1) == sign_out {
+                     Line::from(format!("› {choice}")).style(selection_style())
+                 } else {
+@@ -509,8 +510,8 @@
+         let header = usize::from(height >= 4) + usize::from(height >= 6);
+         let footer = usize::from(height >= 5) + usize::from(height >= 7);
+         if header > 0 {
+-            let title = format!("Accounts {total} · {sort}");
+-            let hint = "    Left · Resets";
++            let title = crate::localization::render("Accounts {total} · {sort}", &[&total, &sort]);
++            let hint = crate::localization::tr("    Left · Resets");
+             let mut heading = Line::from(Span::raw(title).bold());
+             if heading.width() + display_width(hint) <= width {
+                 heading.spans.push(Span::styled(hint, secondary_text_style()));
+@@ -557,10 +558,11 @@
+         let hints = match (self.searching, width) {
+             (true, _) => ["↑↓ move · Enter select", "Esc clear search"],
+             (_, 38..) => ["↑↓ move · Enter select · Esc close", "R refresh · A add · D remove"],
++            _ if width < 18 && crate::localization::is_chinese() => ["↑↓ Enter Esc", "R A D"],
+             _ => ["↑↓ Enter Esc", "R refresh A add D remove"],
+         };
+         for (i, hint) in hints.iter().take(footer).enumerate() {
+-            draw(height - footer + i, &Line::from(*hint).style(secondary_text_style()));
++            draw(height - footer + i, &Line::from(crate::localization::tr(hint)).style(secondary_text_style()));
+         }
+     }
+ }
+--- a/codex-rs/tui/src/app/account_menu.rs
++++ b/codex-rs/tui/src/app/account_menu.rs
+@@ -75,11 +75,11 @@
+                         "Last account. Codex will close. Local history will be kept.".into()
+                     }
+                     AfterLogout::Switch { label, .. } => {
+-                        format!("Switch to {label} and reopen Codex.")
++                        crate::localization::render("Switch to {label} and reopen Codex.", &[&label])
+                     }
+                 };
+                 self.chat_widget.show_selection_view(SelectionViewParams {
+-                    title: Some(format!("Sign out of {label}?")),
++                    title: Some(crate::localization::render("Sign out of {label}?", &[&label])),
+                     subtitle: Some(subtitle),
+                     items: vec![
+                         SelectionItem {
+@@ -162,7 +162,7 @@
+             }
+             AccountAction::ConfirmRemoval { session, label } => {
+                 self.chat_widget.show_selection_view(SelectionViewParams {
+-                    title: Some(format!("Remove {label} from this device?")),
++                    title: Some(crate::localization::render("Remove {label} from this device?", &[&label])),
+                     subtitle: Some("Local conversation history will be kept.".into()),
+                     items: vec![
+                         SelectionItem {
+@@ -225,7 +225,7 @@
+                     {
+                         bail!("Account list changed. Reopen /logout.");
+                     }
+-                    format!("After signing out of {label}, switch to")
++                    crate::localization::render("After signing out of {label}, switch to", &[&label])
+                 }
+                 None => "Sign out of which account?".into(),
+             };
+@@ -283,7 +283,7 @@
+             let name = account
+                 .email
+                 .or(account.display_name)
+-                .unwrap_or_else(|| format!("Account {}", i + 1));
++                .unwrap_or_else(|| crate::localization::render("Account {}", &[&(i + 1)]));
+             let label = name.clone();
+             let session = account.session_id;
+             let active = account.is_active;
+--- a/codex-rs/tui/src/app/agent_center/render.rs
++++ b/codex-rs/tui/src/app/agent_center/render.rs
+@@ -127,13 +127,13 @@
+         if state.editing_metadata() && !layout.search.is_empty() {
+             if state.rename_target.is_some() {
+                 let mut area = layout.search;
+-                let prefix_width = 9.min(area.width);
++                let prefix_width = (crate::localization::tr("Rename › ").width() as u16).min(area.width);
+                 area.x += prefix_width;
+                 area.width -= prefix_width;
+                 return state.input.cursor_pos(area);
+             }
+             let input = &state.search;
+-            let prefix = "Search › ";
++            let prefix = crate::localization::tr("Search › ");
+             let available = usize::from(layout.search.width).saturating_sub(prefix.width() + 1);
+             return Some((
+                 layout.search.x
+@@ -174,7 +174,7 @@
+         const DIRECTORY: &str = "Directory";
+         let grouping = match state.grouping {
+             AgentsOverviewGrouping::Project => "Project",
+-            AgentsOverviewGrouping::Directory => DIRECTORY,
++            AgentsOverviewGrouping::Directory => crate::localization::tr(DIRECTORY),
+             AgentsOverviewGrouping::Status => "Status",
+             AgentsOverviewGrouping::Model => "Model",
+         };
+@@ -194,6 +194,7 @@
+                 ("Command Center", "  "),
+                 ("Group:", " "),
+             ]
++            .map(|(title, prefix)| (crate::localization::tr(title), crate::localization::tr(prefix)))
+             .into_iter()
+             .find(|(title, prefix)| {
+                 title.width() + prefix.width() + DIRECTORY.width() + key_width <= width
+@@ -224,7 +225,7 @@
+                     .filter(|row| state.includes_row(row))
+                     .filter(|row| group.is_none_or(|group| group == row.group))
+                     .count();
+-                format!("{label} {count}")
++                format!("{} {count}", crate::localization::tr(label))
+             })
+             .collect::<Vec<_>>();
+         let mut tabs = inset(row(layout.header, /*offset*/ 1, /*height*/ 1));
+@@ -263,12 +264,12 @@
+             if state.rename_target.is_some() {
+                 line("Rename › ".cyan().bold(), layout.search, buf);
+                 let mut area = layout.search;
+-                let prefix_width = 9.min(area.width);
++                let prefix_width = (crate::localization::tr("Rename › ").width() as u16).min(area.width);
+                 area.x += prefix_width;
+                 area.width -= prefix_width;
+                 WidgetRef::render_ref(&&state.input, area, buf);
+             } else {
+-                let label = "Search › ";
++                let label = crate::localization::tr("Search › ");
+                 let available = usize::from(layout.search.width).saturating_sub(label.width() + 1);
+                 line(
+                     vec![
+@@ -306,7 +307,7 @@
+             && history.is_none()
+             && notice.is_none()
+         {
+-            let full_label = "Loading additional tasks…";
++            let full_label = crate::localization::tr("Loading additional tasks…");
+             // Reserve a column each for the spinner and its trailing space.
+             let label = if full_label.width() + 2 <= usize::from(footer.width) {
+                 full_label
+--- a/codex-rs/tui/src/app/agent_center/rows.rs
++++ b/codex-rs/tui/src/app/agent_center/rows.rs
+@@ -71,7 +71,7 @@
+                 .is_some_and(|&index| self.dot_row(index).is_some());
+         let top_padding =
+             top_padding + u16::from(area.height >= 4 && self.dock_focused.is_none() && has_dots);
+-        let heading = if has_dots { "Name" } else { heading };
++        let heading = crate::localization::tr(if has_dots { "Name" } else { heading });
+         let viewport = row(area, top_padding, area.height - top_padding - padding);
+         state.scroll_area = viewport;
+         let entries = self.center_rows(&indices, &state);
+@@ -200,13 +200,13 @@
+             )
+         };
+         let task_age = |task: &AgentsOverviewRow| age(sort.timestamp(&task.thread));
+-        const STARTING_STATUS: &str = "Starting…";
++        let starting_status = crate::localization::tr("Starting…");
+         let wide = state.list_width >= STATUS_COLUMNS_MIN_WIDTH;
+         let widths = wide.then(|| {
+             let mut status_width = if starting_row.is_some() {
+-                STARTING_STATUS.width()
++                starting_status.width()
+             } else {
+-                "Status".width()
++                crate::localization::tr("Status").width()
+             };
+             let mut updated_width = sort.label().width();
+             for task in indices.iter().filter_map(|&index| self.rows.get(index)) {
+@@ -285,7 +285,7 @@
+                             selected_style,
+                             buf,
+                         );
+-                        line(STARTING_STATUS, status, buf);
++                        line(starting_status, status, buf);
+                         status_visible = true;
+                     }
+                     continue;
+@@ -295,7 +295,7 @@
+                         .iter()
+                         .filter(|&&index| self.dot_row(index).is_some_and(|row| row.shared))
+                         .count();
+-                    line(format!("Shared with me  {count}").dim(), rect, buf);
++                    line(crate::localization::render("Shared with me  {count}", &[&count]).dim(), rect, buf);
+                     continue;
+                 }
+                 TaskListRow::Group(index) | TaskListRow::Task(index) => *index,
+--- a/codex-rs/tui/src/bottom_pane/approval_overlay.rs
++++ b/codex-rs/tui/src/bottom_pane/approval_overlay.rs
+@@ -288,14 +288,14 @@
+             ApprovalRequest::Exec(request) => {
+                 let title = if request.kind == CommandExecutionApprovalKind::WriteStdin {
+                     request.command.get(2).map_or_else(
+-                        || "Would you like to send input to the existing terminal?".to_string(),
++                        || crate::localization::tr("Would you like to send input to the existing terminal?").to_string(),
+                         |process_id| {
+-                            format!("Would you like to send input to terminal {process_id}?")
++                            crate::localization::render("Would you like to send input to terminal {process_id}?", &[&process_id])
+                         },
+                     )
+                 } else {
+                     request.network_approval_context.as_ref().map_or_else(
+-                        || "Would you like to run the following command?".to_string(),
++                        || crate::localization::tr("Would you like to run the following command?").to_string(),
+                         |network_approval_context| {
+                             format!(
+                                 "Do you want to approve network access to \"{}\"?",
+--- a/codex-rs/tui/src/bottom_pane/chat_composer.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer.rs
+@@ -598,6 +598,7 @@
+                 | SlashCommand::Ide
+                 | SlashCommand::DebugConfig
+                 | SlashCommand::Theme
++                | SlashCommand::Language
+                 | SlashCommand::Pets
+                 | SlashCommand::Ps
+                 | SlashCommand::Stop
+--- a/codex-rs/tui/src/bottom_pane/footer.rs
++++ b/codex-rs/tui/src/bottom_pane/footer.rs
+@@ -627,7 +627,7 @@
+ pub(crate) fn side_conversation_context_line(label: &str) -> Line<'static> {
+     let mut line = Line::default();
+     let rest = if let Some(rest) = label.strip_prefix("Side ") {
+-        line.extend(["Side".magenta().bold(), " ".into()]);
++        line.extend([crate::localization::tr("Side").magenta().bold(), " ".into()]);
+         rest
+     } else {
+         label
+@@ -649,7 +649,7 @@
+         .find_map(|action| part.strip_suffix(action).map(|keys| (keys, action)))
+         {
+             line.extend(key_hint::key_label_spans(keys));
+-            line.push_span(action.set_style(secondary_text_style()));
++            line.push_span(crate::localization::tr(action).set_style(secondary_text_style()));
+         } else {
+             line.push_span(part.to_owned().magenta());
+         }
+--- a/codex-rs/tui/src/bottom_pane/shortcut_overlay.rs
++++ b/codex-rs/tui/src/bottom_pane/shortcut_overlay.rs
+@@ -478,11 +478,11 @@
+                     .collect::<Vec<_>>();
+                 (!keys.is_empty()).then(|| Shortcut {
+                     key: keys.join(" / "),
+-                    action: entry.action,
++                    action: crate::localization::tr(entry.action),
+                 })
+             })
+             .collect();
+-        Group { title, entries }
++        Group { title: crate::localization::tr(title), entries }
+     });
+     match view {
+         ShortcutView::List if keyboard_fits_width(width) => {
+--- a/codex-rs/tui/src/chatwidget/constructor.rs
++++ b/codex-rs/tui/src/chatwidget/constructor.rs
+@@ -104,8 +104,8 @@
+         let mut config = config;
+         config.model = model.clone();
+         let prevent_idle_sleep = config.features.enabled(Feature::PreventIdleSleep);
+-        let placeholder = PLACEHOLDER.to_string();
+-        let side_placeholder = SIDE_PLACEHOLDER.to_string();
++        let placeholder = crate::localization::tr(PLACEHOLDER).to_string();
++        let side_placeholder = crate::localization::tr(SIDE_PLACEHOLDER).to_string();
+
+         let model_override = model.as_deref();
+         let model_for_header = model
+--- a/codex-rs/tui/src/chatwidget/input_flow.rs
++++ b/codex-rs/tui/src/chatwidget/input_flow.rs
+@@ -118,7 +118,8 @@
+                 | SlashCommand::Title
+                 | SlashCommand::Status
+                 | SlashCommand::Statusline
+-                | SlashCommand::Theme,
++                | SlashCommand::Theme
++                | SlashCommand::Language,
+             ) => false,
+             InputResult::Command(_)
+             | InputResult::ServiceTierCommand(_)
+--- a/codex-rs/tui/src/chatwidget/model_popups.rs
++++ b/codex-rs/tui/src/chatwidget/model_popups.rs
+@@ -205,8 +205,8 @@
+             })];
+
+             let is_current = !items.iter().any(|item| item.is_current);
+-            let description = Some(format!(
+-                "Choose a specific model and reasoning level (current: {current_label})"
++            let description = Some(crate::localization::render(
++                "Choose a specific model and reasoning level (current: {current_label})", &[&current_label]
+             ));
+
+             items.push(SelectionItem {
+@@ -315,7 +315,7 @@
+             });
+         }
+
+-        let header = self.model_menu_header("Select Model and Effort", "");
++        let header = self.model_menu_header(crate::localization::tr("Select Model and Effort"), "");
+         self.show_model_selection_view(
+             model_ids,
+             SelectionViewParams {
+@@ -547,7 +547,7 @@
+         };
+         let warning_text = warn_effort.as_ref().map(|effort| {
+             let effort_label = Self::reasoning_effort_label(effort);
+-            format!("⚠ {effort_label} reasoning effort can quickly consume Plus plan rate limits")
++            crate::localization::render("⚠ {effort_label} reasoning effort can quickly consume Plus plan rate limits", &[&effort_label])
+         });
+         let warn_for_model = preset.model.starts_with("gpt-5.1-codex")
+             || preset.model.starts_with("gpt-5.1-codex-max")
+@@ -600,7 +600,7 @@
+             let effort = choice.clone();
+             let mut effort_label = Self::reasoning_effort_label(&effort);
+             if Some(choice) == default_choice.as_ref() {
+-                effort_label.push_str(" (default)");
++                effort_label.push_str(crate::localization::tr(" (default)"));
+             }
+
+             let description = supported
+@@ -668,7 +668,7 @@
+         }
+
+         let header = self.model_picker_header(vec![Line::from(
+-            format!("Select Reasoning Level for {model_label}").bold(),
++            crate::localization::render("Select Reasoning Level for {model_label}", &[&model_label]).bold(),
+         )]);
+
+         self.bottom_pane.show_selection_view(SelectionViewParams {
+--- a/codex-rs/tui/src/chatwidget/plan_implementation.rs
++++ b/codex-rs/tui/src/chatwidget/plan_implementation.rs
+@@ -67,12 +67,12 @@
+     );
+
+     SelectionViewParams {
+-        title: Some(PLAN_IMPLEMENTATION_TITLE.to_string()),
++        title: Some(crate::localization::tr(PLAN_IMPLEMENTATION_TITLE).to_string()),
+         subtitle: None,
+         footer_hint: Some(standard_popup_hint_line()),
+         items: vec![
+             SelectionItem {
+-                name: PLAN_IMPLEMENTATION_YES.to_string(),
++                name: crate::localization::tr(PLAN_IMPLEMENTATION_YES).to_string(),
+                 description: Some("Switch to Default and start coding".to_string()),
+                 selected_description: None,
+                 is_current: false,
+@@ -82,7 +82,7 @@
+                 ..Default::default()
+             },
+             SelectionItem {
+-                name: PLAN_IMPLEMENTATION_CLEAR_CONTEXT.to_string(),
++                name: crate::localization::tr(PLAN_IMPLEMENTATION_CLEAR_CONTEXT).to_string(),
+                 description: Some(clear_context_description),
+                 selected_description: None,
+                 is_current: false,
+@@ -92,7 +92,7 @@
+                 ..Default::default()
+             },
+             SelectionItem {
+-                name: PLAN_IMPLEMENTATION_NO.to_string(),
++                name: crate::localization::tr(PLAN_IMPLEMENTATION_NO).to_string(),
+                 description: Some("Continue planning with the model".to_string()),
+                 selected_description: None,
+                 is_current: false,
+--- a/codex-rs/tui/src/chatwidget/rate_limits.rs
++++ b/codex-rs/tui/src/chatwidget/rate_limits.rs
+@@ -66,8 +66,9 @@
+                 let limit_label =
+                     limit_label_for_window(secondary_window_minutes, /*is_secondary*/ true);
+                 let remaining_percent = 100.0 - threshold;
+-                warnings.push(format!(
+-                    "Heads up, you have less than {remaining_percent:.0}% of your {limit_label} limit left."
++                warnings.push(crate::localization::render(
++                    "Heads up, you have less than {remaining_percent:.0}% of your {limit_label} limit left.",
++                    &[&format!("{remaining_percent:.0}"), &crate::localization::tr(&limit_label)],
+                 ));
+             }
+         }
+@@ -92,8 +93,9 @@
+                 let limit_label =
+                     limit_label_for_window(primary_window_minutes, /*is_secondary*/ false);
+                 let remaining_percent = 100.0 - threshold;
+-                warnings.push(format!(
+-                    "Heads up, you have less than {remaining_percent:.0}% of your {limit_label} limit left."
++                warnings.push(crate::localization::render(
++                    "Heads up, you have less than {remaining_percent:.0}% of your {limit_label} limit left.",
++                    &[&format!("{remaining_percent:.0}"), &crate::localization::tr(&limit_label)],
+                 ));
+             }
+         }
+--- a/codex-rs/tui/src/chatwidget/service_tiers.rs
++++ b/codex-rs/tui/src/chatwidget/service_tiers.rs
+@@ -129,7 +129,7 @@
+         }
+         let description = (!selected_model.is_empty()).then(|| {
+             let model = self.model_display_name_for(&selected_model);
+-            format!("{model} · choose model and reasoning effort")
++            crate::localization::render("{model} · choose model and reasoning effort", &[&model])
+         });
+         self.bottom_pane
+             .set_model_commands(description, commands, speeds);
+--- a/codex-rs/tui/src/chatwidget/settings_popups.rs
++++ b/codex-rs/tui/src/chatwidget/settings_popups.rs
+@@ -4,6 +4,7 @@
+ //! orchestration module without changing their event wiring.
+
+ use super::*;
++use crate::bottom_pane::popup_consts::picker_hint_line_for_keymap;
+
+ impl ChatWidget {
+     pub(super) fn open_theme_picker(&mut self) {
+@@ -14,6 +15,39 @@
+             self.last_rendered_width.get(),
+         );
+         self.bottom_pane.show_selection_view(params);
++    }
++
++    pub(super) fn open_language_picker(&mut self) {
++        let current = crate::localization::is_chinese();
++        let items = [(false, "English"), (true, "简体中文")]
++            .into_iter()
++            .map(|(chinese, name)| SelectionItem {
++                name: name.into(),
++                is_current: chinese == current,
++                actions: vec![Box::new(move |tx| {
++                    let notice = match crate::localization::save(chinese) {
++                        Ok(()) => history_cell::new_info_event(
++                            "Language changed. Restart Codex to apply. / 语言已更改，重启 Codex 后生效。"
++                                .into(),
++                            /*hint*/ None,
++                        ),
++                        Err(error) => history_cell::new_error_event(format!(
++                            "Failed to save language preference: {error}"
++                        )),
++                    };
++                    tx.send(AppEvent::InsertHistoryCell(Box::new(notice)));
++                })],
++                dismiss_on_select: true,
++                require_explicit_confirmation: true,
++                ..Default::default()
++            })
++            .collect();
++        self.show_selection_view(SelectionViewParams {
++            title: Some("Language / 语言".into()),
++            footer_hint: Some(picker_hint_line_for_keymap(&self.bottom_pane.list_keymap())),
++            items,
++            ..SelectionViewParams::picker()
++        });
+     }
+
+     pub(crate) fn open_experimental_popup(&mut self) {
+--- a/codex-rs/tui/src/chatwidget/slash_dispatch.rs
++++ b/codex-rs/tui/src/chatwidget/slash_dispatch.rs
+@@ -665,6 +665,7 @@
+             SlashCommand::Theme => {
+                 self.open_theme_picker();
+             }
++            SlashCommand::Language => self.open_language_picker(),
+             SlashCommand::Pets => {
+                 self.open_pets_picker();
+             }
+@@ -1500,6 +1501,7 @@
+             | SlashCommand::Statusline
+             | SlashCommand::Config
+             | SlashCommand::Theme
++            | SlashCommand::Language
+             | SlashCommand::Tui
+             | SlashCommand::Pets => QueueDrain::Stop,
+         }
+--- a/codex-rs/tui/src/chatwidget/status_view.rs
++++ b/codex-rs/tui/src/chatwidget/status_view.rs
+@@ -188,7 +188,7 @@
+             (true, "  ", "usage"),
+             (true, " ", "usage"),
+         ] {
+-            let line = render(compact, separator, usage_label);
++            let line = render(compact, separator, crate::localization::tr(usage_label));
+             if line.width() <= usize::from(width) {
+                 return line;
+             }
+@@ -220,7 +220,7 @@
+         }
+         if area.height > 1 {
+             render_filled_tab_bar(
+-                &StatusReport::TAB_TITLES,
++                &StatusReport::TAB_TITLES.map(crate::localization::tr),
+                 self.tab,
+                 Rect {
+                     y: row.y + area.height.min(HEADING_ROWS) - 1,
+--- a/codex-rs/tui/src/chatwidget/tui_mode_picker.rs
++++ b/codex-rs/tui/src/chatwidget/tui_mode_picker.rs
+@@ -19,8 +19,8 @@
+         ]
+         .into_iter()
+         .map(|(enabled, name, description)| SelectionItem {
+-            name: name.into(),
+-            description: Some(description.into()),
++            name: crate::localization::tr(name).into(),
++            description: Some(crate::localization::tr(description).into()),
+             is_current: enabled == self.local_settings.tui.fullscreen_transcript,
+             actions: vec![Box::new(move |tx| {
+                 tx.send(AppEvent::FullscreenTranscriptSelected { enabled });
+--- a/codex-rs/tui/src/chatwidget/usage_notice.rs
++++ b/codex-rs/tui/src/chatwidget/usage_notice.rs
+@@ -75,14 +75,15 @@
+         } else {
+             format!("{}%", 100 - used_percent)
+         };
+-        let emphasis = if used_percent >= 95 { "only " } else { "" };
+-        let summary = format!("⚠ {label} limit: {emphasis}{remaining} left");
++        let label = crate::localization::tr(&label);
++        let emphasis = if used_percent >= 95 { crate::localization::tr("only ") } else { "" };
++        let summary = crate::localization::render("⚠ {label} limit: {emphasis}{remaining} left", &[&label, &emphasis, &remaining]);
+         let reset = resets_at
+             .and_then(|timestamp| DateTime::from_timestamp(timestamp, /*nsecs*/ 0))
+             .filter(|reset| *reset > now)
+             .map(|reset| {
+                 format!(
+-                    " · resets at {}",
++                    "{}{}", crate::localization::tr(" · resets at "),
+                     crate::status::format_reset_timestamp(
+                         reset.with_timezone(&Local),
+                         now,
+@@ -95,7 +96,7 @@
+         if used_percent >= 90 {
+             style = style.bold();
+         }
+-        let compact = Line::from(format!("⚠ {label} {remaining} left"));
++        let compact = Line::from(crate::localization::render("⚠ {label} {remaining} left", &[&label, &remaining]));
+         // Prefer half the row, but keep a complete warning on narrow terminals.
+         let notice_width = (usize::from(width) / 2)
+             .max(compact.width())
+--- a/codex-rs/tui/src/history_cell/separators.rs
++++ b/codex-rs/tui/src/history_cell/separators.rs
+@@ -118,7 +118,7 @@
+             } else {
+                 format!("{seconds}s")
+             };
+-            label_parts.push(format!("Worked for {elapsed}"));
++            label_parts.push(crate::localization::render("Worked for {elapsed}", &[&elapsed]));
+         }
+         if let Some(completed_at) = self.completed_at {
+             let date_format = if completed_at.date_naive() == today {
+--- a/codex-rs/tui/src/keymap_setup/picker.rs
++++ b/codex-rs/tui/src/keymap_setup/picker.rs
+@@ -286,7 +286,7 @@
+         tabs.push(SelectionTab {
+             id: tab.id.to_string(),
+             label: tab.label.to_string(),
+-            header: keymap_header(tab.description.to_string(), action_count_line(count)),
++            header: keymap_header(crate::localization::tr(tab.description).to_string(), action_count_line(count)),
+             items: keymap_selection_items(
+                 tab_rows,
+                 "No shortcuts in this group",
+@@ -355,10 +355,10 @@
+         .filter(|descriptor| descriptor.is_visible(action_filter))
+         .map(|descriptor| KeymapActionRow {
+             context: descriptor.context,
+-            context_label: descriptor.context_label,
++            context_label: crate::localization::tr(descriptor.context_label),
+             action: descriptor.action,
+             label: action_label(descriptor.action),
+-            description: descriptor.description,
++            description: crate::localization::tr(descriptor.description),
+             binding_summary: format_action_binding_summary(
+                 runtime_keymap,
+                 descriptor.context,
+--- a/codex-rs/tui/src/keymap_setup.rs
++++ b/codex-rs/tui/src/keymap_setup.rs
+@@ -155,11 +155,11 @@
+         .iter()
+         .find(|descriptor| descriptor.context == context && descriptor.action == action);
+     let context_label = descriptor
+-        .map(|descriptor| descriptor.context_label)
++        .map(|descriptor| crate::localization::tr(descriptor.context_label))
+         .unwrap_or(context.as_str())
+         .to_string();
+     let description = descriptor
+-        .map(|descriptor| descriptor.description)
++        .map(|descriptor| crate::localization::tr(descriptor.description))
+         .unwrap_or("Configure this shortcut.");
+     let remove_disabled_reason =
+         (!custom_binding).then(|| "No custom root override to remove".to_string());
+--- a/codex-rs/tui/src/lib.rs
++++ b/codex-rs/tui/src/lib.rs
+@@ -187,6 +187,7 @@
+ mod line_truncation;
+ pub(crate) mod live_wrap;
+ mod local_settings;
++pub mod localization;
+ mod rendered_selection;
+ pub use live_wrap::RowBuilder;
+ mod local_chatgpt_auth;
+--- /dev/null
++++ b/codex-rs/tui/src/localization.rs
+@@ -0,0 +1,132 @@
++//! UI language is process-wide. A saved change applies at the next launch.
++use codex_utils_home_dir::find_codex_home;
++use regex_lite::Regex;
++use serde_json::Value;
++use std::collections::HashMap;
++use std::fs;
++use std::io;
++use std::io::Write;
++use std::sync::LazyLock;
++use std::sync::OnceLock;
++
++type Dictionary = HashMap<String, String>;
++
++static LANGUAGE: OnceLock<bool> = OnceLock::new();
++static STRINGS: LazyLock<Dictionary> = LazyLock::new(load);
++#[allow(
++    clippy::expect_used,
++    reason = "The field pattern is a fixed source literal."
++)]
++static FIELD: LazyLock<Regex> =
++    LazyLock::new(|| Regex::new(r"\{[^{}]*\}").expect("valid field pattern"));
++
++pub fn is_chinese() -> bool {
++    *LANGUAGE.get_or_init(|| {
++        find_codex_home()
++            .and_then(|home| fs::read_to_string(home.join("language")))
++            .is_ok_and(|lang| lang.trim() == "zh-CN")
++    })
++}
++
++pub(crate) fn save(chinese: bool) -> io::Result<()> {
++    let home = find_codex_home()?.into_path_buf();
++    fs::create_dir_all(&home)?;
++    let mut file = tempfile::NamedTempFile::new_in(&home)?;
++    writeln!(file, "{}", if chinese { "zh-CN" } else { "en" })?;
++    file.persist(home.join("language"))?;
++    Ok(())
++}
++
++fn merge(dict: &mut Dictionary, data: &[u8], overrides: bool) -> bool {
++    let Ok(Value::Object(entries)) = serde_json::from_slice(data) else {
++        return false;
++    };
++    let mut valid = true;
++    for (key, value) in entries {
++        if overrides && !dict.contains_key(&key) {
++            continue;
++        }
++        let Some(text) = value.as_str() else {
++            valid = false;
++            continue;
++        };
++        if text.trim().is_empty()
++            || text
++                .chars()
++                .any(|c| c.is_control() && c != '\n' && c != '\t')
++            || !FIELD
++                .find_iter(&key)
++                .map(|m| m.as_str())
++                .eq(FIELD.find_iter(text).map(|m| m.as_str()))
++        {
++            valid = false;
++            continue;
++        }
++        dict.insert(key, text.to_owned());
++    }
++    valid
++}
++
++fn load() -> Dictionary {
++    let mut dict = Dictionary::new();
++    let mut valid = merge(&mut dict, include_bytes!("zh-CN.json"), false);
++    if let Ok(home) = find_codex_home() {
++        match fs::read(home.join("locales/zh-CN.json")) {
++            Ok(bytes) => valid &= merge(&mut dict, &bytes, true),
++            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
++            Err(_) => valid = false,
++        }
++    }
++    if !valid {
++        let _ = writeln!(
++            io::stderr(),
++            "Warning: ignored invalid or unreadable zh-CN translations."
++        );
++    }
++    dict
++}
++
++/// Only use for interface text, never for user data or protocol values.
++pub fn tr(text: &str) -> &str {
++    if !is_chinese() {
++        return text;
++    }
++    STRINGS.get(text).map(String::as_str).unwrap_or(text)
++}
++
++/// The dictionary preserves field order. Interpolated strings are never parsed again.
++pub(crate) fn render(key: &str, values: &[&dyn std::fmt::Display]) -> String {
++    let template = tr(key);
++    let mut result = String::new();
++    let mut start = 0;
++    for (field, value) in FIELD.find_iter(template).zip(values) {
++        result.push_str(&template[start..field.start()]);
++        result.push_str(&value.to_string());
++        start = field.end();
++    }
++    result.push_str(&template[start..]);
++    result
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn overrides_preserve_fields_and_fall_back_per_entry() {
++        let mut dict = Dictionary::new();
++        assert!(merge(
++            &mut dict,
++            r#"{"Hi {name}":"你好 {name}","Next":"下一项"}"#.as_bytes(),
++            false
++        ));
++        assert!(!merge(
++            &mut dict,
++            r#"{"Hi {name}":"你好","Next":"下一个"}"#.as_bytes(),
++            true
++        ));
++        assert!(!merge(&mut dict, b"{", true));
++        assert_eq!(dict["Hi {name}"], "你好 {name}");
++        assert_eq!(dict["Next"], "下一个");
++    }
++}
+--- a/codex-rs/tui/src/onboarding/trust_directory.rs
++++ b/codex-rs/tui/src/onboarding/trust_directory.rs
+@@ -59,7 +59,7 @@
+         // Measure the mandatory content before giving any rows to variable-length paths.
+         let mut children = vec![(
+             0,
+-            Paragraph::new(if self.restricted && self.existing_task {
++            Paragraph::new(crate::localization::tr(if self.restricted && self.existing_task {
+                 "This existing task may retain settings \
+                  and history, including project configuration or hooks loaded while it was trusted. \
+                  To use restricted settings, start a new task. The folder's trust setting will not change."
+@@ -72,7 +72,7 @@
+                  your permission settings. Folder settings can run code automatically, \
+                  even without a model request. Continue only if you trust these files. \
+                  Your trust decision will be saved."
+-            })
++            }))
+             .wrap(Wrap { trim: true })
+             .inset(Insets::vh(/*v*/ 0, /*h*/ 2)),
+         )];
+--- a/codex-rs/tui/src/resume_picker.rs
++++ b/codex-rs/tui/src/resume_picker.rs
+@@ -2738,7 +2738,7 @@
+     if state.query.is_empty() {
+         "Type to search".set_style(secondary_text_style()).into()
+     } else {
+-        truncate_text(&format!("Search: {}", state.query), usize::from(width)).into()
++        truncate_text(&crate::localization::render("Search: {}", &[&state.query]), usize::from(width)).into()
+     }
+ }
+
+@@ -4125,7 +4125,7 @@
+         .max(1);
+     vec![
+         "  │ ".set_style(secondary_text_style()),
+-        format!("{label:<LABEL_WIDTH$}").set_style(secondary_text_style()),
++        format!("{label}{}", " ".repeat(LABEL_WIDTH.saturating_sub(label.width()))).set_style(secondary_text_style()),
+         "  ".set_style(secondary_text_style()),
+         render_value(value_width).into(),
+     ]
+@@ -4159,18 +4159,18 @@
+         return "now".to_string();
+     }
+     if seconds < 60 {
+-        return format!("{seconds}s ago");
++        return crate::localization::render("{seconds}s ago", &[&seconds]);
+     }
+     let minutes = seconds / 60;
+     if minutes < 60 {
+-        return format!("{minutes}m ago");
++        return crate::localization::render("{minutes}m ago", &[&minutes]);
+     }
+     let hours = minutes / 60;
+     if hours < 24 {
+-        return format!("{hours}h ago");
++        return crate::localization::render("{hours}h ago", &[&hours]);
+     }
+     let days = hours / 24;
+-    format!("{days}d ago")
++    crate::localization::render("{days}d ago", &[&days])
+ }
+
+ fn format_relative_time_long(reference: DateTime<Utc>, ts: DateTime<Utc>) -> String {
+@@ -4194,9 +4194,9 @@
+
+ fn plural_time(value: i64, unit: &str) -> String {
+     if value == 1 {
+-        format!("1 {unit} ago")
++        crate::localization::render("1 {unit} ago", &[&unit])
+     } else {
+-        format!("{value} {unit}s ago")
++        crate::localization::render("{value} {unit}s ago", &[&value, &unit])
+     }
+ }
+
+--- a/codex-rs/tui/src/slash_command.rs
++++ b/codex-rs/tui/src/slash_command.rs
+@@ -68,6 +68,7 @@
+     Title,
+     Statusline,
+     Theme,
++    Language,
+     #[strum(to_string = "pets", serialize = "pet")]
+     Pets,
+     Mcp,
+@@ -96,7 +97,7 @@
+ impl SlashCommand {
+     /// User-visible description shown in the popup.
+     pub fn description(self) -> &'static str {
+-        match self {
++        crate::localization::tr(match self {
+             SlashCommand::Config => "configure Codex preferences",
+             SlashCommand::Feedback => "send logs to maintainers or save a ZIP",
+             SlashCommand::New => "start a new chat during a conversation",
+@@ -133,6 +134,7 @@
+             SlashCommand::Title => "configure which items appear in the terminal title",
+             SlashCommand::Statusline => "configure which items appear in the status line",
+             SlashCommand::Theme => "choose a syntax highlighting theme",
++            SlashCommand::Language => "choose interface language / 选择界面语言",
+             SlashCommand::Pets => "choose or hide the terminal pet",
+             SlashCommand::Ps => "list background terminals",
+             SlashCommand::Stop => "stop all background terminals",
+@@ -168,7 +170,7 @@
+             SlashCommand::Logout => "choose a ChatGPT account to sign out",
+             SlashCommand::Rollout => "print the rollout file path",
+             SlashCommand::TestApproval => "test approval request",
+-        }
++        })
+     }
+
+     /// Command string without the leading '/'. Provided for compatibility with
+@@ -283,6 +285,7 @@
+             | SlashCommand::Export
+             | SlashCommand::Keymap
+             | SlashCommand::Tui
++            | SlashCommand::Language
+             | SlashCommand::Vim
+             | SlashCommand::ElevateSandbox
+             | SlashCommand::Experimental
+--- a/codex-rs/tui/src/status/card.rs
++++ b/codex-rs/tui/src/status/card.rs
+@@ -409,7 +409,7 @@
+         let window_fmt = format_tokens_compact(context.window);
+
+         Some(vec![
+-            Span::from(format!("{percent}% left")),
++            Span::from(crate::localization::render("{percent}% left", &[&percent])),
+             Span::from(" (").dim(),
+             Span::from(used_fmt).dim(),
+             Span::from(" used / ").dim(),
+@@ -511,7 +511,7 @@
+                     let base_line = Line::from(base_spans.clone());
+
+                     if let Some(resets_at) = resets_at.as_ref() {
+-                        let reset_text = format!("(resets {resets_at})");
++                        let reset_text = crate::localization::render("(resets {resets_at})", &[&resets_at]);
+                         value.push(' ');
+                         value.push_str(&reset_text);
+                         let resets_span = Span::from(reset_text.clone()).dim();
+--- a/codex-rs/tui/src/status/format.rs
++++ b/codex-rs/tui/src/status/format.rs
+@@ -66,7 +66,7 @@
+     {
+         let label_width = labels
+             .into_iter()
+-            .map(|label| display_width(label.as_ref()))
++            .map(|label| display_width(crate::localization::tr(label.as_ref())))
+             .max()
+             .unwrap_or(0)
+             .min(max_label_width);
+@@ -95,7 +95,7 @@
+         ReportRow {
+             field: Some(StatusField {
+                 id: StatusFieldId::Named(label),
+-                label: label.trim_start().into(),
++                label: crate::localization::tr(label).trim_start().into(),
+                 value,
+             }),
+             lines: vec![Line::from(self.full_spans(label, spans))],
+@@ -134,7 +134,7 @@
+         mut value_spans: Vec<Span<'static>>,
+     ) -> Vec<Span<'static>> {
+         let mut spans = Vec::with_capacity(value_spans.len() + 1);
+-        spans.push(self.label_span(label));
++        spans.push(self.label_span(crate::localization::tr(label)));
+         spans.append(&mut value_spans);
+         spans
+     }
+--- a/codex-rs/tui/src/status/helpers.rs
++++ b/codex-rs/tui/src/status/helpers.rs
+@@ -21,14 +21,14 @@
+ ) -> (String, Vec<String>) {
+     let mut details: Vec<String> = Vec::new();
+     if let Some((_, effort)) = entries.iter().find(|(k, _)| *k == "reasoning effort") {
+-        details.push(format!("reasoning {}", effort.to_ascii_lowercase()));
++        details.push(format!("{} {}", crate::localization::tr("reasoning"), effort.to_ascii_lowercase()));
+     }
+     if let Some((_, summary)) = entries.iter().find(|(k, _)| *k == "reasoning summaries") {
+         let summary = summary.trim();
+         if summary.eq_ignore_ascii_case("none") || summary.eq_ignore_ascii_case("off") {
+-            details.push("summaries off".to_string());
++            details.push(crate::localization::tr("summaries off").to_string());
+         } else if !summary.is_empty() {
+-            details.push(format!("summaries {}", summary.to_ascii_lowercase()));
++            details.push(format!("{} {}", crate::localization::tr("summaries"), summary.to_ascii_lowercase()));
+         }
+     }
+
+--- a/codex-rs/tui/src/status/rate_limits.rs
++++ b/codex-rs/tui/src/status/rate_limits.rs
+@@ -458,7 +458,7 @@
+
+ /// Formats a compact textual summary from remaining percentage.
+ pub(crate) fn format_status_limit_summary(percent_remaining: f64) -> String {
+-    format!("{percent_remaining:.0}% left")
++    crate::localization::render("{percent_remaining:.0}% left", &[&format!("{percent_remaining:.0}")])
+ }
+
+ /// Formats the value of the workspace credits field when available.
+--- a/codex-rs/tui/src/status_indicator_widget.rs
++++ b/codex-rs/tui/src/status_indicator_widget.rs
+@@ -173,7 +173,11 @@
+
+     fn header_spans(&self, now: Instant, columns: usize) -> Vec<Span<'static>> {
+         summary_shimmer(
+-            self.header(),
++            match self.header() {
++                label @ ("Working" | "Thinking" | "Running" | "Reconnecting to server…")
++                    if !self.header.is_reasoning() => crate::localization::tr(label),
++                label => label,
++            },
+             now.saturating_duration_since(self.header_started_at),
+             self.shimmer_motion(),
+             columns,
