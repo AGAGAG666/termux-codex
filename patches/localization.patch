@@ -1110,3 +1110,497 @@
              now.saturating_duration_since(self.header_started_at),
              self.shimmer_motion(),
              columns,
+--- a/codex-rs/tui/src/chatwidget/usage.rs
++++ b/codex-rs/tui/src/chatwidget/usage.rs
+@@ -36,3 +36,3 @@
+                 (true, Some(available_count)) if available_count > 0 => {
+-                    (true, format!("{available_count} available"))
++                    (true, crate::localization::render("{available_count} available", &[&available_count]))
+                 }
+@@ -207,6 +207,5 @@
+             title: Some("Usage limit resets".to_string()),
+-            subtitle: Some(format!(
++            subtitle: Some(crate::localization::render(
+                 "{} {} available.",
+-                reset_credits.available_count,
+-                reset_label(reset_credits.available_count)
++                &[&reset_credits.available_count, &reset_label(reset_credits.available_count)],
+             )),
+@@ -451,5 +450,5 @@
+                 self.available_rate_limit_reset_credits = Some(available_count);
+-                format!(
++                crate::localization::render(
+                     "Usage reset. You have {available_count} {} left.",
+-                    reset_label(available_count)
++                    &[&available_count, &reset_label(available_count)],
+                 )
+@@ -556,5 +555,5 @@
+         self.pending_rate_limit_reset_hint = Some(history_cell::new_info_event(
+-            format!(
++            crate::localization::render(
+                 "You have {available_count} {} available. Run /usage to use one.",
+-                reset_label(available_count)
++                &[&available_count, &reset_label(available_count)],
+             ),
+--- a/codex-rs/tui/src/chatwidget/reset_credits.rs
++++ b/codex-rs/tui/src/chatwidget/reset_credits.rs
+@@ -38,6 +38,6 @@
+                         let expires_at = expires_at.with_timezone(&Local);
+-                        format!(
++                        crate::localization::render(
+                             "Expires {} on {}",
+-                            expires_at.format(clock_format.time_format()),
+-                            expires_at.format("%-d %b %Y")
++                            &[&expires_at.format(clock_format.time_format()),
++                              &expires_at.format(if crate::localization::is_chinese() { "%Y-%m-%d" } else { "%-d %b %Y" })],
+                         )
+--- a/codex-rs/tui/src/recap/mod.rs
++++ b/codex-rs/tui/src/recap/mod.rs
+@@ -79,4 +79,4 @@
+         Some(SelectionItem {
+-            name: format!("Watch {YEAR} recap"),
+-            description: Some("Your year in Codex".into()),
++            name: crate::localization::render("Watch {YEAR} recap", &[&YEAR]),
++            description: Some(crate::localization::tr("Your year in Codex").into()),
+             actions: vec![Box::new(|tx| tx.send(AppEvent::YearRecap(Action::Replay)))],
+--- a/codex-rs/tui/src/analytics/render.rs
++++ b/codex-rs/tui/src/analytics/render.rs
+@@ -109,3 +109,3 @@
+         let heading = Line::from(vec![
+-            plan.map(|plan| format!("Usage · {plan}"))
++            plan.map(|plan| crate::localization::render("Usage · {plan}", &[&plan]))
+                 .unwrap_or_else(|| "Usage".into())
+--- a/codex-rs/tui/src/analytics/summary_panel.rs
++++ b/codex-rs/tui/src/analytics/summary_panel.rs
+@@ -91,3 +91,3 @@
+                     .current_streak_days
+-                    .map(|days| format!("{days} days")),
++                    .map(|days| crate::localization::render("{days} days", &[&days])),
+             ),
+@@ -97,3 +97,3 @@
+                     .longest_streak_days
+-                    .map(|days| format!("{days} days")),
++                    .map(|days| crate::localization::render("{days} days", &[&days])),
+             ),
+@@ -225,3 +225,3 @@
+                             format!("{prefix}{}", name.trim()).into(),
+-                            column_width.saturating_sub(value.len() + 1),
++                            column_width.saturating_sub(unicode_width::UnicodeWidthStr::width(value.as_str()) + 1),
+                         ),
+@@ -266,3 +266,3 @@
+                 lines.push(
+-                    format!("Statistics as of {}", date.format("%b %-d, %Y"))
++                    crate::localization::render("Statistics as of {}", &[&date.format(if crate::localization::is_chinese() { "%Y-%m-%d" } else { "%b %-d, %Y" })])
+                         .set_style(secondary_style())
+@@ -331,6 +331,6 @@
+     match (hours, minutes) {
+-        (0, 0) => format!("{seconds}s"),
+-        (0, minutes) => format!("{minutes}m"),
+-        (hours, 0) => format!("{hours}h"),
+-        (hours, minutes) => format!("{hours}h {minutes}m"),
++        (0, 0) => crate::localization::render("{seconds}s", &[&seconds]),
++        (0, minutes) => crate::localization::render("{minutes}m", &[&minutes]),
++        (hours, 0) => crate::localization::render("{hours}h", &[&hours]),
++        (hours, minutes) => crate::localization::render("{hours}h {minutes}m", &[&hours, &minutes]),
+     }
+--- a/codex-rs/tui/src/analytics/activity_chart.rs
++++ b/codex-rs/tui/src/analytics/activity_chart.rs
+@@ -201,3 +201,3 @@
+         }
+-        let label = date.format("%b").to_string();
++        let label = date.format(if crate::localization::is_chinese() { "%m" } else { "%b" }).to_string();
+         let offset = (column - first_column) * 2;
+--- a/codex-rs/tui/src/analytics/chrome.rs
++++ b/codex-rs/tui/src/analytics/chrome.rs
+@@ -10,2 +10,12 @@
+ impl AnalyticsView {
++    pub(super) fn report_time_format(&self) -> &'static str {
++        if !crate::localization::is_chinese() {
++            return self.clock_format.date_time_format();
++        }
++        match self.clock_format {
++            crate::clock_format::ClockFormat::TwelveHour => "%m/%d %-I:%M %p",
++            crate::clock_format::ClockFormat::TwentyFourHour => "%m/%d %H:%M",
++        }
++    }
++
+     pub(super) fn tab_label(&self, section: Section) -> &'static str {
+@@ -99,28 +109,25 @@
+         let mut controls = vec![
+-            format!(
++            crate::localization::render(
+                 "Tab / {} · next / previous report",
+-                crate::key_hint::shift(crossterm::event::KeyCode::Tab).display_label()
++                &[&crate::key_hint::shift(crossterm::event::KeyCode::Tab).display_label()],
+             ),
+-            format!(
++            crate::localization::render(
+                 "1–{} · open a report directly",
+-                self.visible_sections().len()
++                &[&self.visible_sections().len()],
+             ),
+-            format!(
++            crate::localization::render(
+                 "{} / {} · select chart day or plan window",
+-                self.hint(ListAction::MoveLeft),
+-                self.hint(ListAction::MoveRight)
++                &[&self.hint(ListAction::MoveLeft), &self.hint(ListAction::MoveRight)],
+             ),
+-            format!(
++            crate::localization::render(
+                 "{} / {} · select chat or plan period; scroll Overview",
+-                self.hint(ListAction::MoveUp),
+-                self.hint(ListAction::MoveDown)
++                &[&self.hint(ListAction::MoveUp), &self.hint(ListAction::MoveDown)],
+             ),
+-            format!(
++            crate::localization::render(
+                 "{} · expand or collapse details",
+-                self.hint(ListAction::Accept)
++                &[&self.hint(ListAction::Accept)],
+             ),
+-            format!(
++            crate::localization::render(
+                 "{} / {} · scroll report",
+-                self.hint(ListAction::PageUp),
+-                self.hint(ListAction::PageDown)
++                &[&self.hint(ListAction::PageUp), &self.hint(ListAction::PageDown)],
+             ),
+@@ -145,10 +152,9 @@
+             "R · refresh all reports".into(),
+-            format!(
++            crate::localization::render(
+                 "z · dashboard / focused report; {} · focus dashboard card",
+-                self.hint(ListAction::Accept)
++                &[&self.hint(ListAction::Accept)],
+             ),
+-            format!(
++            crate::localization::render(
+                 "{} · back; q / {} · close usage",
+-                self.hint(ListAction::Cancel),
+-                crate::key_hint::ctrl(crossterm::event::KeyCode::Char('c')).display_label()
++                &[&self.hint(ListAction::Cancel), &crate::key_hint::ctrl(crossterm::event::KeyCode::Char('c')).display_label()],
+             ),
+@@ -164,5 +170,5 @@
+         {
+-            controls.push(format!(
++            controls.push(crate::localization::render(
+                 "Report updated {} UTC",
+-                updated.format(self.clock_format.date_time_format())
++                &[&updated.format(self.report_time_format())],
+             ));
+--- a/codex-rs/tui/src/analytics/controls.rs
++++ b/codex-rs/tui/src/analytics/controls.rs
+@@ -131,4 +131,4 @@
+                     "{}–{}",
+-                    dates.start().format("%b %-d"),
+-                    dates.end().format("%b %-d, %Y")
++                    dates.start().format(if crate::localization::is_chinese() { "%m/%d" } else { "%b %-d" }),
++                    dates.end().format(if crate::localization::is_chinese() { "%Y-%m-%d" } else { "%b %-d, %Y" })
+                 )
+@@ -137,4 +137,4 @@
+                     "{}–{}",
+-                    dates.start().format("%b %-d, %Y"),
+-                    dates.end().format("%b %-d, %Y")
++                    dates.start().format(if crate::localization::is_chinese() { "%Y-%m-%d" } else { "%b %-d, %Y" }),
++                    dates.end().format(if crate::localization::is_chinese() { "%Y-%m-%d" } else { "%b %-d, %Y" })
+                 )
+@@ -193,3 +193,3 @@
+                     " sort: ".dim(),
+-                    super::task_panel::METRICS[self.task_metric()].into(),
++                    crate::localization::tr(super::task_panel::METRICS[self.task_metric()]).into(),
+                 ]),
+@@ -280,5 +280,5 @@
+             .map(|updated| {
+-                format!(
++                crate::localization::render(
+                     "Updated · {} UTC",
+-                    updated.format(self.clock_format.date_time_format())
++                    &[&updated.format(self.report_time_format())],
+                 )
+--- a/codex-rs/tui/src/analytics/chart.rs
++++ b/codex-rs/tui/src/analytics/chart.rs
+@@ -76,3 +76,3 @@
+         let cursor = self.sections[section].cursor.min(days.len() - 1);
+-        let selected_date = days[cursor].0.format("%b %-d").to_string();
++        let selected_date = days[cursor].0.format(if crate::localization::is_chinese() { "%m/%d" } else { "%b %-d" }).to_string();
+         let day = days[cursor].1;
+@@ -164,3 +164,3 @@
+                 ) {
+-                    format!("No {unit} reported in this range.")
++                    crate::localization::render("No {unit} reported in this range.", &[&unit])
+                         .set_style(secondary_style())
+@@ -191,3 +191,3 @@
+             }
+-            Some(day) if relative => number(format!(" · {} usage units", data::amount(day.total))),
++            Some(day) if relative => number(crate::localization::render(" · {} usage units", &[&data::amount(day.total)])),
+             Some(day) => number(format!(
+@@ -263,3 +263,3 @@
+             Some((
+-                format!("{} more", remaining.len()),
++                crate::localization::render("{} more", &[&remaining.len()]),
+                 remaining.iter().map(|(_, value)| value.value).sum::<f64>(),
+@@ -322,5 +322,5 @@
+                 if day.is_none() {
+-                    format!("Data not reported for {selected_date}.")
+-                } else {
+-                    format!("No {unit} reported for {selected_date}.")
++                    crate::localization::render("Data not reported for {selected_date}.", &[&selected_date])
++                } else {
++                    crate::localization::render("No {unit} reported for {selected_date}.", &[&unit, &selected_date])
+                 }
+@@ -338,5 +338,5 @@
+             lines.push(
+-                format!(
++                crate::localization::render(
+                     "Updated {} UTC",
+-                    updated.format(self.clock_format.date_time_format())
++                    &[&updated.format(self.report_time_format())],
+                 )
+--- a/codex-rs/tui/src/analytics/dashboard.rs
++++ b/codex-rs/tui/src/analytics/dashboard.rs
+@@ -47,5 +47,5 @@
+                     content.push(
+-                        format!(
++                        crate::localization::render(
+                             "{}d{}",
+-                            if self.ranges[self.range_group(section) as usize] == 0 {
++                            &[&if self.ranges[self.range_group(section) as usize] == 0 {
+                                 7
+@@ -54,3 +54,3 @@
+                             },
+-                            if section == Section::Usage && self.business() {
++                            &if section == Section::Usage && self.business() {
+                                 format!(
+@@ -61,3 +61,3 @@
+                                 String::new()
+-                            }
++                            }],
+                         )
+@@ -72,6 +72,5 @@
+                     content.push(
+-                        format!(
++                        crate::localization::render(
+                             "By {}",
+-                            self.group_label(section, self.sections[section].group)
+-                                .to_lowercase()
++                            &[&self.group_label(section, self.sections[section].group).to_lowercase()],
+                         )
+--- a/codex-rs/tui/src/analytics/task_panel.rs
++++ b/codex-rs/tui/src/analytics/task_panel.rs
+@@ -18,2 +18,3 @@
+ use std::cmp::Ordering;
++use unicode_width::UnicodeWidthStr;
+ use std::ops::Range;
+@@ -168,6 +169,7 @@
+         let metric = self.task_metric();
++        let labels = METRICS.map(crate::localization::tr);
+         let mut lines = wrap(vec![
+-            format!(
++            crate::localization::render(
+                 "Usage estimates · active in past 30 days · sorted by {}",
+-                METRICS[metric]
++                &[&labels[metric]],
+             )
+@@ -203,3 +205,3 @@
+             lines.extend(wrap(vec![
+-                format!("Partial ranking · {partial} partial · {missing} unavailable")
++                crate::localization::render("Partial ranking · {partial} partial · {missing} unavailable", &[&partial, &missing])
+                     .set_style(secondary_style())
+@@ -215,6 +217,6 @@
+                     .iter()
+-                    .map(|chat| amount(available(chat), *index).len())
++                    .map(|chat| amount(available(chat), *index).width())
+                     .max()
+                     .unwrap_or_default()
+-                    .max(METRICS[*index].len())
++                    .max(labels[*index].width())
+             })
+@@ -225,3 +227,3 @@
+                 return chat.map_or_else(
+-                    || METRICS[metric].to_string(),
++                    || labels[metric].to_string(),
+                     |chat| amount(available(chat), metric),
+@@ -234,6 +236,6 @@
+                     let value = chat.map_or_else(
+-                        || METRICS[*index].to_string(),
++                        || labels[*index].to_string(),
+                         |chat| amount(available(chat), *index),
+                     );
+-                    format!("{value:>column_width$}")
++                    format!("{}{value}", " ".repeat(column_width.saturating_sub(value.width())))
+                 })
+@@ -296,3 +298,3 @@
+                     for index in self.task_metrics() {
+-                        let label = METRICS[index];
++                        let label = labels[index];
+                         row.push(columns(
+@@ -314,3 +316,3 @@
+                                 "  Model / effort / speed".bold().into(),
+-                                METRICS[metric].bold().into(),
++                                labels[metric].bold().into(),
+                                 width,
+@@ -379,5 +381,5 @@
+             coverage.push(
+-                format!(
++                crate::localization::render(
+                     "Updated {} UTC · recent activity may be delayed",
+-                    time.format(self.clock_format.date_time_format())
++                    &[&time.format(self.report_time_format())],
+                 )
+@@ -391,3 +393,3 @@
+             lines.push(Line::default());
+-            lines.push(format!("Showing top {} of {count} chats", count.min(/*other*/ 5)).into());
++            lines.push(crate::localization::render("Showing top {} of {count} chats", &[&count.min(/*other*/ 5), &count]).into());
+             lines.extend(wrap(coverage));
+--- a/codex-rs/tui/src/analytics/chat_panel.rs
++++ b/codex-rs/tui/src/analytics/chat_panel.rs
+@@ -19 +19,6 @@
++fn left_column(text: &str, width: usize) -> String {
++    let padding = width.saturating_sub(unicode_width::UnicodeWidthStr::width(text));
++    format!("  {text}{}", " ".repeat(padding))
++}
++
+ impl AnalyticsView {
+@@ -45,5 +50,5 @@
+             lines.extend(wrap(vec![
+-                format!(
+-                    "{missing} chat estimate{} unavailable",
+-                    if missing == 1 { "" } else { "s" }
++                crate::localization::render(
++                    if missing == 1 { "{missing} chat estimate unavailable" } else { "{missing} chat estimates unavailable" },
++                    &[&missing],
+                 )
+@@ -168,7 +173,6 @@
+                                 format!(
+-                                    "  {:<model_width$}  {:<12}  {:<12}",
+-                                    "Model",
+-                                    "Effort",
+-                                    "Speed",
+-                                    model_width = width - 46
++                                    "{}{}{}",
++                                    left_column("Model", width - 46),
++                                    left_column("Effort", 12),
++                                    left_column("Speed", 12),
+                                 )
+@@ -200,11 +204,8 @@
+                             vec![
+-                                format!(
+-                                    "  {:<model_width$}",
+-                                    models
+-                                        .last()
+-                                        .map(std::convert::AsRef::as_ref)
+-                                        .unwrap_or_default()
++                                left_column(
++                                    models.last().map(std::convert::AsRef::as_ref).unwrap_or_default(),
++                                    model_width,
+                                 )
+                                 .bold(),
+-                                format!("  {effort:<12}  {speed:<12}").set_style(secondary_style()),
++                                format!("{}{}", left_column(effort, 12), left_column(speed, 12)).set_style(secondary_style()),
+                             ]
+@@ -238,6 +239,6 @@
+                         row.push(
+-                            format!(
++                            crate::localization::render(
+                                 "  {zeros} zero-credit {}{} · a {}",
+-                                if zeros == 1 { "group" } else { "groups" },
+-                                if self.show_zero_credit_groups {
++                                &[&zeros, &if zeros == 1 { "group" } else { "groups" },
++                                &if self.show_zero_credit_groups {
+                                     ""
+@@ -246,3 +247,3 @@
+                                 },
+-                                if self.show_zero_credit_groups {
++                                &if self.show_zero_credit_groups {
+                                     "hide zeros"
+@@ -250,3 +251,3 @@
+                                     "show all"
+-                                },
++                                }],
+                             )
+@@ -288,3 +289,3 @@
+         let range_height = wrap(vec![
+-            format!("Showing {count}–{count} of {count} chats").into(),
++            crate::localization::render("Showing {count}–{count} of {count} chats", &[&count, &count, &count]).into(),
+         ])
+@@ -317,3 +318,3 @@
+         lines.extend(wrap(vec![
+-            format!("Showing {}–{end} of {count} chats", first + 1)
++            crate::localization::render("Showing {}–{end} of {count} chats", &[&(first + 1), &end, &count])
+                 .set_style(secondary_style())
+--- a/codex-rs/tui/src/analytics/plan_panel.rs
++++ b/codex-rs/tui/src/analytics/plan_panel.rs
+@@ -111,4 +111,4 @@
+                         if selected { "›" } else { " " },
+-                        period.start.format(self.clock_format.date_time_format()),
+-                        period.end.format(self.clock_format.date_time_format()),
++                        period.start.format(self.report_time_format()),
++                        period.end.format(self.report_time_format()),
+                         if period.start <= report.as_of && period.end > report.as_of {
+@@ -227,5 +227,5 @@
+             lines.push(
+-                format!(
++                crate::localization::render(
+                     "Usage as of {} UTC · * current at last update",
+-                    as_of.format(self.clock_format.date_time_format())
++                    &[&as_of.format(self.report_time_format())],
+                 )
+@@ -236,5 +236,5 @@
+                 lines.push(
+-                    format!(
++                    crate::localization::render(
+                         "Available since {} UTC",
+-                        start.format(self.clock_format.date_time_format())
++                        &[&start.format(self.report_time_format())],
+                     )
+--- a/codex-rs/tui/src/analytics/hints.rs
++++ b/codex-rs/tui/src/analytics/hints.rs
+@@ -100,3 +100,3 @@
+                     if !label.is_empty() {
+-                        part.spans.push(format!(" {label}").dim());
++                        part.spans.push(format!(" {}", crate::localization::tr(label)).dim());
+                     }
+--- a/codex-rs/tui/src/analytics/sections.rs
++++ b/codex-rs/tui/src/analytics/sections.rs
+@@ -141,3 +141,3 @@
+         } else {
+-            super::data::GROUP_LABELS[group]
++            crate::localization::tr(super::data::GROUP_LABELS[group])
+         }
+--- a/codex-rs/tui/src/analytics/tokens.rs
++++ b/codex-rs/tui/src/analytics/tokens.rs
+@@ -122,3 +122,7 @@
+                     .map(|(key, value)| AccountAnalyticsValue {
+-                        label: key.clone(),
++                        label: if grouping == AccountAnalyticsGrouping::TokenType {
++                            crate::localization::tr(&key).to_string()
++                        } else {
++                            key.clone()
++                        },
+                         key,
+--- a/codex-rs/tui/src/analytics/plot/annotations.rs
++++ b/codex-rs/tui/src/analytics/plot/annotations.rs
+@@ -178,3 +178,3 @@
+             } else {
+-                "%b %-d"
++                if crate::localization::is_chinese() { "%m/%d" } else { "%b %-d" }
+             };
+--- a/codex-rs/tui/src/analytics/client.rs
++++ b/codex-rs/tui/src/analytics/client.rs
+@@ -167,3 +167,3 @@
+             route(report, grouping, session.backend.account().plan_type).ok_or_else(|| {
+-                "This credit breakdown is not supported for this account type.".to_string()
++                crate::localization::tr("This credit breakdown is not supported for this account type.").to_string()
+             })?;
+@@ -268,6 +268,6 @@
+     match error.status().map(|status| status.as_u16()) {
+-        Some(401) => "Sign in again to load this report.",
+-        Some(403) => "Access denied for this report.",
+-        Some(404) => "This report endpoint is unavailable. Press R to retry.",
+-        _ => "Report request failed. Press R to retry.",
++        Some(401) => crate::localization::tr("Sign in again to load this report."),
++        Some(403) => crate::localization::tr("Access denied for this report."),
++        Some(404) => crate::localization::tr("This report endpoint is unavailable. Press R to retry."),
++        _ => crate::localization::tr("Report request failed. Press R to retry."),
+     }

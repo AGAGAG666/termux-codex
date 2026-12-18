@@ -8,6 +8,12 @@ import sys
 
 # Restrict automatic wrapping to display expressions in known UI modules. Wire values,
 # Rust patterns, format strings, const items and dynamic values stay in their original form.
+USAGE_UI = set("""
+analytics/activity_chart analytics/chart analytics/chat_panel analytics/chats analytics/chrome
+analytics/controls analytics/dashboard analytics/data analytics/normalize analytics/plan_panel
+analytics/render analytics/sections analytics/summary_panel analytics/task_panel analytics/tasks
+chatwidget/reset_credits chatwidget/usage
+""".split())
 UI = """
 app/account_menu app/account_menu/picker app/agent_center/render app/agent_center/rows
 app/agent_center/hints app/agents_overview_view app/dots/directory app/dots/history
@@ -31,7 +37,7 @@ chatwidget/model_popups chatwidget/permission_discovery chatwidget/permission_po
 chatwidget/permissions_menu chatwidget/pets chatwidget/plan_implementation chatwidget/plugin_catalog
 chatwidget/plugins chatwidget/quick_dials chatwidget/realtime_settings chatwidget/review_popups
 chatwidget/session_model_selection chatwidget/settings chatwidget/skills chatwidget/status_view
-chatwidget/transcript_export chatwidget/tui_mode_picker chatwidget/usage chatwidget/worktree_picker
+chatwidget/transcript_export chatwidget/tui_mode_picker chatwidget/worktree_picker
 config_panel/mod config_panel/render dot/reactions dot/replies dot/session exec_cell/render
 history_cell/approvals history_cell/computer_activity history_cell/dynamic history_cell/exec
 history_cell/hook_cell history_cell/mcp history_cell/notices history_cell/patches history_cell/plans
@@ -78,7 +84,7 @@ def scan(dictionary, report):
             missing.add("slash_command.rs · " + key)
 
     matches = 0
-    for module in UI:
+    for module in [*UI, *sorted(USAGE_UI)]:
         path = src / (module + ".rs")
         if not path.is_file():
             missing.add(module + ".rs · module moved")
@@ -112,7 +118,15 @@ def scan(dictionary, report):
                     continue
                 if before.endswith(("tr(", "render(")) or after.lstrip().startswith(("=>", "|")):
                     continue
+                if module == "analytics/normalize" and not before.endswith("=>"):
+                    continue
+                if module in ("analytics/chats", "analytics/tasks") and before.endswith(("Err(", ".ok_or(")):
+                    continue
+                if module not in USAGE_UI and key in ("Skills", "Fast", "credits", "all"):
+                    continue
                 display = DISPLAY.search(before) or STYLE.match(after)
+                if module in USAGE_UI and "{" not in key and not before.endswith("format!("):
+                    display = display or key.lstrip()[:1].isupper() or key in entries
                 phrase = (" " in key.strip() or key[:1].isupper()) and not before and (
                     after.strip() in ("", ",", ".into(),", ".to_string(),", ".into()", ".to_string()")
                 )
