@@ -296,7 +296,7 @@
              popups_enabled: false,
              slash_commands_enabled: false,
              shell_commands_enabled: false,
-@@ -666,7 +681,18 @@
+@@ -670,7 +685,18 @@
      }
  }
 
@@ -312,9 +312,9 @@
 +    tab_prediction: Option<TabPrediction>,
 +    tab_prediction_turn: Option<String>,
 +    tab_prediction_released: bool,
+     enhanced_keys_supported: bool,
      draft: DraftState,
-     popups: PopupState,
-     pub(super) picker_usage: PickerUsage,
+     // Session switches rebuild the composer on the production stack.
 @@ -830,7 +856,7 @@
                      use_shift_enter_hint,
                  )
