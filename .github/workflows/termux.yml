@@ -46,6 +46,9 @@ jobs:
     needs: plan
     if: needs.plan.outputs.candidate != ''
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      checks: write
     timeout-minutes: 350
     env:
       TERMUX_DOCKER_RUN_EXTRA_ARGS: --volume ${{ github.workspace }}/.cargo-cache:/home/builder/.cargo
@@ -108,7 +111,23 @@ jobs:
 
       - name: Build V8, Codex and Code Mode host
         id: compile
-        run: python3 .github/scripts/sync.py build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          env -u GH_TOKEN python3 -u .github/scripts/sync.py build 2>&1 |
+            python3 -u .github/scripts/sync.py progress
+
+      - name: Close build progress check
+        if: always() && steps.compile.outputs.progress_id != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_ID: ${{ steps.compile.outputs.progress_id }}
+          OUTCOME: ${{ steps.compile.outcome }}
+        run: |
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/check-runs/$CHECK_ID" \
+            -f status=completed -f conclusion="$OUTCOME" --silent
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -188,7 +207,13 @@ jobs:
           cd dist
           sha256sum "$deb" | cmp - "$deb.sha256"
           cd ..
-          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
+          if ! git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- . ':(top,exclude)README.md'; then
+            echo "::error::Changes outside README.md reached main during the build. Refusing to publish stale artifacts."
+            exit 1
+          fi
+          git switch --detach FETCH_HEAD
           jq --arg version "$VERSION" --arg digest "$(cut -d' ' -f1 "dist/$deb.sha256")" \
             --argjson localization "$LOCALIZATION" \
             '. + {package: $version, package_sha256: $digest, localization: $localization}' <<< "$CANDIDATE" > upstream.json

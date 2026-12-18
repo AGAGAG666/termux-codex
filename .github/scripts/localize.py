@@ -107,6 +107,9 @@ def scan(dictionary, report):
                     continue
                 if module == "status/card" and key in ("Directory", "Limits", "Warning", "Read Only"):
                     continue
+                # Keep the static action slices constant. Their labels are translated at render time.
+                if module == "history_cell/notices" and key in ("Learn more", "Apply for Daybreak", "Trusted Access"):
+                    continue
                 if before.endswith(("tr(", "render(")) or after.lstrip().startswith(("=>", "|")):
                     continue
                 display = DISPLAY.search(before) or STYLE.match(after)

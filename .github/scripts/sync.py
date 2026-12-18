@@ -1,4 +1,5 @@
 """Resolve a stable Codex release and adapt its Termux recipe for the ARM64 build."""
+from collections import deque
 import hashlib
 import json
 import os
@@ -7,6 +8,8 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import tomllib
 
 patch = b"".join(Path("patches", name).read_bytes() for name in (
@@ -146,4 +149,57 @@ def build():
         print("localization=" + json.dumps(data), file=out)
 
 
-{"plan": plan, "prepare": prepare, "build": build}[sys.argv[1]]()
+def progress():
+    # Only send recognized milestones to Checks. Raw build output stays in the Actions log.
+    recent = deque(maxlen=12)
+    started = time.monotonic()
+    done = threading.Event()
+    mode = "Bilingual"
+    milestones = re.compile(
+        r"Compiling [a-zA-Z0-9_-]+ v[0-9.]+|error\[E\d{4}\]|Finished `release` profile"
+        r"|Reusing cached Android ARM64 V8|UI literals wrapped: \d+"
+        r"|::warning::Localization (patch_conflict|scan_failed|build_failed)"
+    )
+
+    def report():
+        endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/check-runs"
+        run = os.environ["GITHUB_RUN_ID"]
+        payload = dict(name="Termux build progress", head_sha=os.environ["GITHUB_SHA"],
+                       status="in_progress", external_id=run,
+                       details_url=f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run}")
+        method = "POST"
+        while True:
+            final = done.is_set()
+            elapsed = int(time.monotonic() - started)
+            payload["output"] = dict(title=f"{mode} · {elapsed // 60}m {elapsed % 60}s",
+                                     summary="```text\n" + "\n".join(list(recent)) + "\n```")
+            result = subprocess.run(["timeout", "12s", "gh", "api", "-X", method, endpoint,
+                                     "--input", "-", "--jq", ".id"],
+                                    input=json.dumps(payload), text=True, stdout=subprocess.PIPE)
+            if result.returncode:
+                print("::warning::Could not update build progress. See the Actions log.")
+                return
+            if method == "POST":
+                check = int(result.stdout)
+                with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                    print(f"progress_id={check}", file=out)
+                endpoint += f"/{check}"
+                method = "PATCH"
+                payload = {}
+            if final:
+                return
+            done.wait(30)
+
+    worker = threading.Thread(target=report)
+    worker.start()
+    for line in sys.stdin:
+        sys.stdout.write(line)
+        if match := milestones.match(line.lstrip()):
+            if match[1]:
+                mode = f"English fallback ({match[1]})"
+            recent.append(f"{time.strftime('%H:%M:%S UTC', time.gmtime())}  {match[0]}")
+    done.set()
+    worker.join()
+
+
+{"plan": plan, "prepare": prepare, "build": build, "progress": progress}[sys.argv[1]]()

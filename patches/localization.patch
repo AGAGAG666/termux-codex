@@ -684,6 +684,22 @@
          // Prefer half the row, but keep a complete warning on narrow terminals.
          let notice_width = (usize::from(width) / 2)
              .max(compact.width())
+--- a/codex-rs/tui/src/history_cell/notices.rs
++++ b/codex-rs/tui/src/history_cell/notices.rs
+@@ -243,3 +243,4 @@
+         for &(label, url) in self.actions {
++            let label = crate::localization::tr(label);
+             let source = crate::terminal_hyperlinks::annotate_web_urls_in_line(
+                 vec![
+@@ -268,5 +269,7 @@
+             self.actions
+                 .iter()
+-                .map(|(label, target)| Line::from(format!("{label}: {target}"))),
++                .map(|(label, target)| {
++                    Line::from(format!("{}: {target}", crate::localization::tr(label)))
++                }),
+         );
+         lines
 --- a/codex-rs/tui/src/history_cell/separators.rs
 +++ b/codex-rs/tui/src/history_cell/separators.rs
 @@ -118,7 +118,7 @@
