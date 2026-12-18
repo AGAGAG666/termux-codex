@@ -1604,3 +1604,14 @@
 +        Some(404) => crate::localization::tr("This report endpoint is unavailable. Press R to retry."),
 +        _ => crate::localization::tr("Report request failed. Press R to retry."),
      }
+--- a/codex-rs/tui/src/provider_guard.rs
++++ b/codex-rs/tui/src/provider_guard.rs
+@@ -17,7 +17,7 @@
+ }
+
+ pub(crate) fn text(message: &'static str) -> &'static str {
+-    message
++    crate::localization::tr(message)
+ }
+
+ impl Route {

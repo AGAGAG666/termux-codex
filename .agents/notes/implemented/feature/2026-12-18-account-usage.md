@@ -6,6 +6,8 @@ Status: implemented
 
 用户要在切换前比较不同账号的可用额度。两条登录可能共用一个工作区，列表排序也会随查询结果变化。按工作区或屏幕行号匹配结果，可能把额度显示在另一个账号下，或在重登时替换错误的记录。
 
+启动时，失效的 ChatGPT 登录可能让 `account/read` 在用户能打开账号列表前就失败。第三方服务即使有独立凭据，也可能受这次读取影响。
+
 ## Decision
 
 [账号补丁](../../../../patches/account-switching.patch)用 `session_id` 定位保存的登录，用 `account_id` 确认该登录选中的工作区。即使[本地历史列表](2026-12-16-local-history.md)能展示多个账号的会话，额度请求也只使用目标登录的凭证。
@@ -20,15 +22,26 @@ Status: implemented
 
 取消与提交可能同时发生。取消时若已取得登录请求 ID，界面等待该请求的完成通知，超时则提示核对账号。提交后若工作区验证失败，只有新登录仍与本次写入一致时才回滚，避免覆盖随后发生的登录或退出。
 
+## 启动时恢复登录
+
+对于支持保存多条登录的账号，服务端把刷新令牌过期、重复使用或撤销标为 `data.reason = "chatgptLoginExpired"`。后台检查已记录同一凭据的失败时，读取账号也保留这个标记。TUI 只在本地启动的 `account/read` 收到该标记时进入以下分支。
+
+- [官方服务商](2026-12-17-account-switching.md)使用嵌入式服务时，恢复页选中当前登录，等待用户按 Enter 重登、选择其他登录或按 A 添加。页面不自动查额度，R 只查询选中的其他登录。当前账号重登成功或切换成功后重启，Esc 关闭恢复页并退出。非嵌入式本地服务提示使用 `codex --no-daemon`。
+- 恢复页的 D 用于退出账号，须按 y 确认。还有其他登录时，须先手动切换才能退出当前账号。普通 `/account` 中的 D 仍只移除本地记录。
+- 能确认外部 HTTPS 地址和独立凭据时，TUI 提示一次并继续启动。仅配置本地代理或 `PROXY_MANAGED` 占位值不足以确认独立认证。服务商使用 `env_key` 或 `experimental_bearer_token` 时，其请求返回 401 不触发 ChatGPT 凭据轮换。
+
 ## Alternatives considered
 
 - 刷新全部账号方便同时比较，但每次重查一个错误也会请求其他账号。首次打开统一查询，后续由用户选定刷新对象。
 - 允许直接切入失效登录可以少一次操作，但切换后仍无法依靠失效凭证执行请求。失效入口只提供重登和退出，退出沿用[按登录退出与接替账号的确认流程](2026-12-17-account-switching.md)。
+- 自动切到另一条登录能省去选择步骤，却会替用户决定接下来使用哪个账号和工作区。手动恢复保留了这个选择。
 
 ## Consequences
 
-查看额度无需轮流切换账号。每次打开列表仍会产生网络请求，未刷新的行可能过时。跨账号切换需要验证当前工作区，当前登录失效时可能要先恢复该登录。
+查看额度无需轮流切换账号。打开普通额度列表仍会产生网络请求，未刷新的行可能过时。恢复页沿用工作区验证。无法验证当前工作区时，切换和添加账号仍可能失败，需要先重登当前账号。
 
 ## 验证
 
 `saved_usage_and_reauthentication_keep_logins_separate` 覆盖共用工作区、错误登录、取消和回滚。`selection_follows_the_login_and_refresh_only_queues_it_once` 检查重排后刷新目标及重复按键。端到端验证还需分别走网页登录和设备码登录，检查取消后原账号仍可用、成功后只有目标记录被替换。
+
+`recovery_requires_the_account_read_login_failure_marker` 检查同一错误码下不同方法及原因的分流。`recovery_selection_is_manual_and_sign_out_is_explicit` 检查恢复页的选择与退出确认。`require_external_endpoint_and_separate_credential` 检查独立凭据、代理占位值和地址限制。

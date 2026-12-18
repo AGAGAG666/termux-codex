@@ -2029,7 +2029,7 @@
      };
 --- /dev/null
 +++ b/codex-rs/tui/src/app/account_menu/picker.rs
-@@ -0,0 +1,642 @@
+@@ -0,0 +1,733 @@
 +//! A session picker for local logins. The account index is stable for this page's lifetime.
 +//! Only the visible order changes during filtering, sorting and background quota reads.
 +
@@ -2110,6 +2110,8 @@
 +    searching: bool,
 +    // While showing an expired login's choices, navigation stays on that login.
 +    sign_out: Option<bool>,
++    recovery: bool,
++    confirm_sign_out: bool,
 +    scroll: usize,
 +    within: usize,
 +    overflow: usize,
@@ -2130,12 +2132,24 @@
 +            query: String::new(),
 +            searching: false,
 +            sign_out: None,
++            recovery: false,
++            confirm_sign_out: false,
 +            scroll: 0,
 +            within: 0,
 +            overflow: 0,
 +        };
 +        page.reorder();
 +        page
++    }
++
++    fn start_recovery(&mut self) {
++        self.recovery = true;
++        for (index, row) in self.rows.iter_mut().enumerate() {
++            row.loading = false;
++            if row.account.is_active {
++                self.selected = index;
++            }
++        }
 +    }
 +
 +    fn reorder(&mut self) {
@@ -2157,6 +2171,9 @@
 +    }
 +
 +    fn navigate(&mut self, down: bool, step: usize) {
++        if self.confirm_sign_out {
++            return;
++        }
 +        if let Some(choice) = &mut self.sign_out {
 +            *choice = down;
 +            return;
@@ -2198,7 +2215,11 @@
 +        if row.loading {
 +            return None;
 +        }
-+        if row.usage.as_ref().is_some_and(|usage| usage.login_expired) {
++        let expired = row.usage.as_ref().is_some_and(|usage| usage.login_expired);
++        if self.recovery && (row.account.is_active || expired) {
++            return Some(AccountAction::Reauthenticate(session));
++        }
++        if expired {
 +            self.sign_out = Some(false);
 +            return None;
 +        }
@@ -2215,6 +2236,17 @@
 +        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 +        if ctrl && key.code == KeyCode::Char('c') {
 +            return Some(AccountAction::Close);
++        }
++        if self.confirm_sign_out {
++            self.confirm_sign_out = false;
++            if key.code == KeyCode::Char('y') && key.kind == KeyEventKind::Press && !ctrl {
++                let row = &self.rows[self.selected];
++                return Some(AccountAction::Logout {
++                    session: row.account.session_id.clone(),
++                    after: if row.account.is_active { AfterLogout::Close } else { AfterLogout::Stay },
++                });
++            }
++            return None;
 +        }
 +        match key.code {
 +            KeyCode::Esc if self.sign_out.is_some() => self.sign_out = None,
@@ -2253,6 +2285,7 @@
 +            KeyCode::Char('r' | 'R') if !ctrl => {
 +                if let Some(row) = self.rows.get_mut(self.selected)
 +                    && !row.loading
++                    && !(self.recovery && row.account.is_active)
 +                {
 +                    row.loading = true;
 +                    pending.push_front(self.selected);
@@ -2260,6 +2293,10 @@
 +            }
 +            KeyCode::Char('d' | 'D') if !ctrl => {
 +                let row = self.rows.get(self.selected)?;
++                if self.recovery {
++                    self.confirm_sign_out = !row.account.is_active || self.rows.len() == 1;
++                    return None;
++                }
 +                if !row.account.is_active {
 +                    return Some(AccountAction::ConfirmRemoval {
 +                        session: row.account.session_id.clone(),
@@ -2294,7 +2331,7 @@
 +
 +impl App {
 +    pub(super) async fn pick_account(
-+        &mut self,
++        mut app: Option<&mut Self>,
 +        tui: &mut Tui,
 +        server: &mut AppServerSession,
 +        sessions: Vec<AccountSession>,
@@ -2302,7 +2339,12 @@
 +        let alt = AltScreenGuard::enter(tui);
 +        let mut events = alt.tui.event_stream();
 +        let mut page = Picker::new(sessions);
-+        let mut pending: VecDeque<_> = page.order.iter().copied().collect();
++        let mut pending = VecDeque::new();
++        if app.is_none() {
++            page.start_recovery();
++        } else {
++            pending.extend(page.order.iter().copied());
++        }
 +        let mut jobs = FuturesUnordered::new();
 +        let mut clock = tokio::time::interval(Duration::from_secs(30));
 +        let mut size = alt.tui.terminal.size()?;
@@ -2334,7 +2376,7 @@
 +                                return Ok(Some(action));
 +                            }
 +                        }
-+                        TuiEvent::Paste(text) if page.searching && page.sign_out.is_none() => {
++                        TuiEvent::Paste(text) if page.searching && page.sign_out.is_none() && !page.confirm_sign_out => {
 +                            page.query.extend(text.chars().filter(|c| !c.is_control()));
 +                            page.reorder();
 +                        }
@@ -2351,9 +2393,11 @@
 +                    page.rows[index].loading = false;
 +                    page.reorder();
 +                }
-+                event = server.next_event() => {
++                event = server.next_event(), if app.is_some() => {
 +                    let Some(event) = event else { break };
-+                    self.handle_backend_event(server, event).await;
++                    if let Some(app) = app.as_deref_mut() {
++                        app.handle_backend_event(server, event).await;
++                    }
 +                }
 +                _ = clock.tick() => {}
 +            }
@@ -2441,7 +2485,7 @@
 +            if lines.len() == details {
 +                lines.push(Line::from("    No usage data").style(secondary_text_style()));
 +            }
-+        } else {
++        } else if self.account.selected_workspace_account_id.is_none() {
 +            lines.push(Line::from("    No workspace selected").yellow());
 +        }
 +        crate::wrapping::word_wrap_lines(lines, width)
@@ -2511,6 +2555,12 @@
 +                ));
 +            }
 +        };
++        if self.confirm_sign_out {
++            let label = middle_label(&self.rows[self.selected].label, width);
++            draw(0, &Line::from(label).bold());
++            draw(1, &Line::from(crate::provider_guard::text("Sign out? y confirm · Esc cancel")).red());
++            return;
++        }
 +        if let Some(sign_out) = self.sign_out {
 +            let label = middle_label(&self.rows[self.selected].label, width);
 +            let y = height.saturating_sub(6) / 3;
@@ -2546,6 +2596,9 @@
 +            let mut heading = Line::from(Span::raw(title).bold());
 +            if heading.width() + display_width(hint) <= width {
 +                heading.spans.push(Span::styled(hint, secondary_text_style()));
++            }
++            if self.recovery {
++                heading = Line::from(crate::provider_guard::text("Login expired · Choose an account")).red();
 +            }
 +            draw(0, &heading);
 +        }
@@ -2585,6 +2638,21 @@
 +        };
 +        for (i, line) in lines.iter().skip(self.scroll).take(available).enumerate() {
 +            draw(header + i, line);
++        }
++        if self.recovery && !self.searching {
++            let active = self.rows.get(self.selected).is_some_and(|row| row.account.is_active);
++            let action = match active {
++                true => crate::provider_guard::text("Enter sign in again · Esc exit"),
++                false => crate::provider_guard::text("Enter select · R refresh · Esc exit"),
++            };
++            let more = match active && self.rows.len() > 1 {
++                true => crate::provider_guard::text("A add · Switch before signing out"),
++                false => crate::provider_guard::text("A add · D sign out"),
++            };
++            for (i, hint) in [action, more].iter().take(footer).enumerate() {
++                draw(height - footer + i, &Line::from(*hint).style(secondary_text_style()));
++            }
++            return;
 +        }
 +        let hints = match (self.searching, width) {
 +            (true, _) => ["↑↓ move · Enter select", "Esc clear search"],
@@ -2661,6 +2729,29 @@
 +    }
 +
 +    #[test]
++    fn recovery_selection_is_manual_and_sign_out_is_explicit() {
++        let mut page = picker();
++        page.start_recovery();
++        assert!(matches!(page.choose(), Some(AccountAction::Reauthenticate(id)) if id == "z"));
++        let mut pending = VecDeque::new();
++        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
++        page.key(key('r'), &mut pending);
++        assert!(pending.is_empty());
++        page.key(key('d'), &mut pending);
++        assert!(!page.confirm_sign_out);
++        page.navigate(false, 1);
++        assert!(matches!(page.choose(), Some(AccountAction::Switch { session, .. }) if session == "b"));
++        page.key(key('d'), &mut pending);
++        assert!(page.confirm_sign_out);
++        assert!(page.key(key('n'), &mut pending).is_none());
++        assert!(!page.confirm_sign_out);
++        page.key(key('d'), &mut pending);
++        page.navigate(false, 1);
++        assert!(matches!(page.key(key('y'), &mut pending),
++            Some(AccountAction::Logout { session, after: AfterLogout::Stay }) if session == "b"));
++    }
++
++    #[test]
 +    fn narrow_layout_preserves_the_percentage_and_the_full_width_shows_both_times() {
 +        let now = Local::now();
 +        let reset = Some(now.timestamp() + 64 * 3600);
@@ -2674,7 +2765,7 @@
 +}
 --- /dev/null
 +++ b/codex-rs/tui/src/app/account_menu.rs
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,448 @@
 +//! Local ChatGPT account picker. Only display metadata and opaque choices reach the TUI.
 +mod picker;
 +
@@ -2881,19 +2972,7 @@
 +            }
 +            AccountAction::List | AccountAction::LogoutList => {}
 +        }
-+        let response = handle
-+            .request_typed::<AccountSessionsResponse>(ClientRequest::AccountSessionsList {
-+                request_id: server.next_request_id(),
-+                params: AccountSessionsListParams {
-+                    refresh_workspace_metadata: false,
-+                },
-+            })
-+            .await?;
-+        if !response.supports_chatgpt_account_switching {
-+            bail!(
-+                "Account switching requires a managed ChatGPT login and chatgpt_account_switching."
-+            );
-+        }
++        let response = list_accounts(server).await?;
 +        if logging_out {
 +            let title = match &leaving {
 +                Some((id, label)) => {
@@ -2914,12 +2993,85 @@
 +            });
 +            return Ok(AppRunControl::Continue);
 +        }
-+        let picked = Box::pin(self.pick_account(tui, server, response.sessions)).await;
++        let picked = Box::pin(Self::pick_account(Some(self), tui, server, response.sessions)).await;
 +        tui.frame_requester().schedule_frame();
 +        if let Some(action) = picked? {
 +            self.app_event_tx.send(AppEvent::AccountMenu(action));
 +        }
 +        Ok(AppRunControl::Continue)
++    }
++}
++
++async fn list_accounts(server: &mut AppServerSession) -> Result<AccountSessionsResponse> {
++    let response = server.request_handle()
++        .request_typed::<AccountSessionsResponse>(ClientRequest::AccountSessionsList {
++            request_id: server.next_request_id(),
++            params: AccountSessionsListParams {
++                refresh_workspace_metadata: false,
++            },
++        })
++        .await?;
++    if !response.supports_chatgpt_account_switching {
++        bail!(
++            "Account switching requires a managed ChatGPT login and chatgpt_account_switching."
++        );
++    }
++    Ok(response)
++}
++
++pub(crate) async fn recover_login(
++    tui: &mut Tui,
++    server: &mut AppServerSession,
++    config: &crate::legacy_core::config::Config,
++    local_settings: &crate::local_settings::LocalSettings,
++) -> Result<crate::AppExitInfo> {
++    loop {
++        let response = list_accounts(server).await?;
++        let action = Box::pin(App::pick_account(None, tui, server, response.sessions)).await?;
++        let action = match action {
++            None | Some(AccountAction::Close) => return Ok(crate::AppExitInfo::default()),
++            Some(action) => action,
++        };
++        if let Some(message) = crate::provider_guard::route(config).await.blocked() {
++            bail!("{message}");
++        }
++        match action {
++            AccountAction::Switch { session, workspace } => {
++                switch_account(server, session, workspace).await?;
++            }
++            AccountAction::Add | AccountAction::Reauthenticate(_) => {
++                let target = match action {
++                    AccountAction::Reauthenticate(id) => Some(id),
++                    _ => None,
++                };
++                let active = target.is_some() && target == response.active_session_id;
++                let mut pending = Vec::new();
++                let success = Box::pin(crate::onboarding::onboarding_screen::run_add_account(
++                    tui, server, config, local_settings, &mut pending, target,
++                )).await?;
++                if !success || !active {
++                    continue;
++                }
++            }
++            AccountAction::Logout { session, after } => {
++                let last_account = matches!(after, AfterLogout::Close);
++                server.request_handle()
++                    .request_typed::<LogoutAccountResponse>(ClientRequest::AccountSessionsLogout {
++                        request_id: server.next_request_id(),
++                        params: AccountSessionsLogoutParams { session_id: session, last_account },
++                    })
++                    .await?;
++                if last_account {
++                    return Ok(crate::AppExitInfo::default());
++                }
++                continue;
++            }
++            _ => return Ok(crate::AppExitInfo::default()),
++        }
++        return Ok(crate::AppExitInfo {
++            exit_reason: ExitReason::AccountSwitched,
++            ..Default::default()
++        });
 +    }
 +}
 +
@@ -3064,7 +3216,27 @@
 +}
 --- a/codex-rs/tui/src/app/event_dispatch.rs
 +++ b/codex-rs/tui/src/app/event_dispatch.rs
-@@ -1412,6 +1412,19 @@
+@@ -82,6 +82,19 @@
+         app_server: &mut AppServerSession,
+         event: AppEvent,
+     ) -> Result<AppRunControl> {
++        if matches!(&event, AppEvent::AccountMenu(_) | AppEvent::Logout) {
++            let current = self.chat_widget.quota_provider_id();
++            let unchanged = current == self.config.model_provider_id
++                && self.chat_widget.config_ref().model_providers.get(current) == Some(&self.config.model_provider);
++            let route = match unchanged {
++                true => crate::provider_guard::route(&self.config).await,
++                false => crate::provider_guard::Route::Changed,
++            };
++            if let Some(message) = route.blocked() {
++                self.chat_widget.add_error_message(message.into());
++                return Ok(AppRunControl::Continue);
++            }
++        }
+         let from_agents_overview = matches!(event, AppEvent::ForkAgentsOverviewThreadReady { .. });
+         let event = if let AppEvent::ForkAgentsOverviewThreadReady { thread_id } = event {
+             if self.current_displayed_thread_id() != Some(thread_id)
+@@ -1478,6 +1491,19 @@
                      }
                  }
              },
@@ -3105,7 +3277,22 @@
                  }
 --- a/codex-rs/tui/src/app/startup.rs
 +++ b/codex-rs/tui/src/app/startup.rs
-@@ -2254,7 +2254,9 @@
+@@ -1316,6 +1316,14 @@
+                 })
+         };
+         // This launch warning belongs to the TUI, independent of picker/trust client replacement.
++        if app_server.independent_after_expiry {
++            let warning = crate::provider_guard::text(
++                "ChatGPT login expired. Continuing with the third-party provider.",
++            );
++            app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
++                history_cell::StartupWarningsCell::new(vec![warning.into()]),
++            )));
++        }
+         if let Some(warning) = daemon_startup_warning {
+             app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
+                 history_cell::StartupWarningsCell::new(vec![warning]),
+@@ -2429,7 +2437,9 @@
          };
          if matches!(
              exit_reason_result,
@@ -3122,11 +3309,11 @@
  use tokio_util::sync::CancellationToken;
  use toml::Value as TomlValue;
  use uuid::Uuid;
-+mod account_menu;
++pub(crate) mod account_menu;
  mod account_status;
  mod agent_message_consolidation;
  mod agent_navigation;
-@@ -559,6 +560,7 @@
+@@ -561,6 +562,7 @@
  pub enum ExitReason {
      #[default]
      UserRequested,
@@ -3961,3 +4148,445 @@
              | SlashCommand::Logout
              | SlashCommand::MemoryDrop
              | SlashCommand::MemoryUpdate => false,
+--- a/codex-rs/app-server/src/request_processors/account_processor/workspace_routing.rs
++++ b/codex-rs/app-server/src/request_processors/account_processor/workspace_routing.rs
+@@ -17,6 +17,7 @@
+ use codex_login::WorkspaceRoutingRequest;
+ use codex_login::WorkspaceRoutingResolver;
+ use codex_login::auth::RefreshTokenFailedError;
++use codex_login::auth::RefreshTokenFailedReason;
+ use codex_model_provider::ProviderAccount;
+ use codex_model_provider::ProviderAccountError;
+ use codex_model_provider::ProviderAccountState;
+@@ -219,6 +220,16 @@
+     }
+ }
+
++fn login_rejection(failure: RefreshTokenFailedError) -> JSONRPCErrorError {
++    let mut error = internal_error(failure.to_string());
++    if matches!(failure.reason, RefreshTokenFailedReason::Expired
++        | RefreshTokenFailedReason::Exhausted | RefreshTokenFailedReason::Revoked)
++    {
++        error.data = Some(serde_json::json!({"reason":"chatgptLoginExpired"}));
++    }
++    error
++}
++
+ impl AccountRequestProcessor {
+     pub(super) async fn read_account_for_background_workspace_routing(
+         &self,
+@@ -284,8 +295,19 @@
+                     }));
+                     error
+                 }
++                AccountReadError::Routing(WorkspaceRoutingError::RefreshTokenRejected(failure))
++                    if self.auth_manager.supports_saved_accounts() => login_rejection(failure),
+                 AccountReadError::Routing(error) => internal_error(error.to_string()),
+             })?;
++        // An earlier background routing check may already have suppressed the rejected login.
++        if read.account_state.requires_openai_auth && read.account_state.account.is_none()
++            && self.auth_manager.supports_saved_accounts()
++            && let Some(auth) = self.auth_manager.auth_cached()
++            && let Some(failure) = self.auth_manager.refresh_failure_for_auth(&auth)
++            && failure.reason != RefreshTokenFailedReason::Other
++        {
++            return Err(login_rejection(failure));
++        }
+         let mut account = read.account_state.account.map(Account::from);
+         if let Some(Account::Chatgpt { workspace_name, .. }) = &mut account {
+             *workspace_name = read.workspace_name;
+--- a/codex-rs/core/src/client.rs
++++ b/codex-rs/core/src/client.rs
+@@ -3726,6 +3726,10 @@
+         }
+     }
+
++    // An independent provider's 401 cannot be repaired by rotating the ChatGPT login.
++    if provider.info().env_key.is_some() || provider.info().experimental_bearer_token.is_some() {
++        return Err(provider.map_api_error(ApiError::Transport(transport)));
++    }
+     if let Some(recovery) = auth_recovery
+         && recovery.has_next()
+     {
+--- a/codex-rs/tui/src/app_server_session.rs
++++ b/codex-rs/tui/src/app_server_session.rs
+@@ -275,6 +275,22 @@
+     color_eyre::Report::new(err).wrap_err(message)
+ }
+
++pub(crate) fn expired_login(err: &color_eyre::Report) -> bool {
++    matches!(err.downcast_ref::<TypedRequestError>(),
++        Some(TypedRequestError::Server { method, source }) if method == "account/read"
++            && source.data.as_ref().and_then(|data| data.get("reason")).and_then(|v| v.as_str())
++                == Some("chatgptLoginExpired"))
++}
++
++pub(crate) fn independent_account() -> GetAccountResponse {
++    GetAccountResponse {
++        account: None,
++        user_id: None,
++        requires_openai_auth: false,
++        workspace_routing: None,
++    }
++}
++
+ pub(crate) fn is_method_not_found(error: &TypedRequestError) -> bool {
+     let TypedRequestError::Server { method, source } = error else {
+         return false;
+@@ -441,6 +457,7 @@
+     thread_params_mode: ThreadParamsMode,
+     /// Explicit CLI provider selection, distinct from resolved configuration defaults.
+     pub(crate) model_provider_override: Option<String>,
++    pub(crate) independent_after_expiry: bool,
+     history_support: ThreadHistorySupport,
+     pub(crate) thread_settings_update_supported: bool,
+     cloud_turn_settings: user_message_submission::PendingCloudTurnSettings,
+@@ -747,6 +764,7 @@
+             remote_cwd_override: None,
+             thread_params_mode,
+             model_provider_override: None,
++            independent_after_expiry: false,
+             history_support: ThreadHistorySupport::Paginated,
+             thread_settings_update_supported: true,
+             cloud_turn_settings: Default::default(),
+@@ -834,6 +852,7 @@
+         view.cloud_layout_slots = Arc::clone(&self.cloud_layout_slots);
+         view.remote_cwd_override = self.remote_cwd_override.clone();
+         view.model_provider_override = self.model_provider_override.clone();
++        view.independent_after_expiry = self.independent_after_expiry;
+         view.history_support = self.history_support;
+         view.thread_settings_update_supported = self.thread_settings_update_supported;
+         view.default_model = self.default_model.clone();
+@@ -1049,12 +1068,7 @@
+             && !config.model_provider.requires_openai_auth
+             && crate::daemon_startup::is_builtin_oss_provider(&config.model_provider_id)
+         {
+-            return Ok(GetAccountResponse {
+-                account: None,
+-                user_id: None,
+-                requires_openai_auth: false,
+-                workspace_routing: None,
+-            });
++            return Ok(independent_account());
+         }
+         self.read_account().await
+     }
+@@ -1287,7 +1301,7 @@
+     /// (to check auth mode without the overhead of a full bootstrap).
+     pub(crate) async fn read_account(&mut self) -> Result<GetAccountResponse> {
+         let account_request_id = self.next_request_id();
+-        self.request_handle
++        let result = self.request_handle
+             .request_typed(ClientRequest::GetAccount {
+                 request_id: account_request_id,
+                 params: GetAccountParams {
+@@ -1295,7 +1309,11 @@
+                 },
+             })
+             .await
+-            .map_err(|err| bootstrap_request_error("account/read failed", err))
++            .map_err(|err| bootstrap_request_error("account/read failed", err));
++        match result {
++            Err(err) if self.independent_after_expiry && expired_login(&err) => Ok(independent_account()),
++            other => other,
++        }
+     }
+
+     pub(crate) async fn next_event(&mut self) -> Option<AppServerSessionEvent> {
+@@ -4329,6 +4347,26 @@
+     }
+
+     #[test]
++    fn recovery_requires_the_account_read_login_failure_marker() {
++        for (method, reason, expected) in [
++            ("account/read", Some("chatgptLoginExpired"), true),
++            ("account/read", Some("governmentWorkspaceRequired"), false),
++            ("account/read", None, false),
++            ("thread/start", Some("chatgptLoginExpired"), false),
++        ] {
++            let err = bootstrap_request_error("account/read failed", TypedRequestError::Server {
++                method: method.to_owned(),
++                source: JSONRPCErrorError {
++                    code: -32603,
++                    message: "401 Unauthorized".into(),
++                    data: reason.map(|reason| json!({ "reason": reason })),
++                },
++            });
++            assert_eq!(expired_login(&err), expected);
++        }
++    }
++
++    #[test]
+     fn thread_settings_update_compat_detects_unsupported_errors() {
+         let cases = [
+             (JSONRPC_METHOD_NOT_FOUND, "method not found", true),
+--- a/codex-rs/tui/src/lib.rs
++++ b/codex-rs/tui/src/lib.rs
+@@ -111,6 +111,7 @@
+ mod additional_dirs;
+ mod analytics;
+ mod app;
++mod provider_guard;
+ mod app_backtrack;
+ mod app_command;
+ mod app_event;
+@@ -1460,6 +1461,26 @@
+     clear_inline_loading(&mut tui);
+     let (login_status, mut startup_account) = match login_status {
+         Ok(Ok((login_status, account))) => (login_status, Some(account)),
++        Ok(Err(err)) if !uses_remote_workspace && app_server_session::expired_login(&err) => {
++            let route = provider_guard::route(&initial_config).await;
++            if route != provider_guard::Route::Independent {
++                let result = if route == provider_guard::Route::Official
++                    && active_app_server.uses_embedded_app_server()
++                {
++                    Box::pin(app::account_menu::recover_login(
++                        &mut tui, active_app_server, &initial_config, &local_settings,
++                    )).await
++                } else if route == provider_guard::Route::Official {
++                    Err(err.wrap_err(provider_guard::text("Use codex --no-daemon to manage local ChatGPT accounts.")))
++                } else {
++                    Err(err)
++                };
++                shutdown_startup_session(app_server.take(), &mut terminal_restore_guard).await;
++                return result;
++            }
++            active_app_server.independent_after_expiry = true;
++            (LoginStatus::NotAuthenticated, Some(app_server_session::independent_account()))
++        }
+         Ok(Err(err)) => {
+             shutdown_startup_session(app_server.take(), &mut terminal_restore_guard).await;
+             return Err(err);
+--- /dev/null
++++ b/codex-rs/tui/src/provider_guard.rs
+@@ -0,0 +1,230 @@
++use crate::legacy_core::config::Config;
++use codex_config::CONFIG_TOML_FILE;
++use codex_config::config_toml::ConfigToml;
++use codex_model_provider::DEFAULT_CHATGPT_BASE_URL;
++use codex_model_provider::provider_uses_first_party_auth_path;
++use codex_model_provider_info::ModelProviderInfo;
++use codex_model_provider_info::OPENAI_PROVIDER_ID;
++use codex_utils_absolute_path::AbsolutePathBufGuard;
++use url::Url;
++
++#[derive(PartialEq, Eq, Debug)]
++pub(crate) enum Route {
++    Official,
++    Independent,
++    Unknown,
++    Changed,
++}
++
++pub(crate) fn text(message: &'static str) -> &'static str {
++    message
++}
++
++impl Route {
++    pub(crate) fn blocked(&self) -> Option<&'static str> {
++        match self {
++            Self::Official => None,
++            Self::Independent => Some(text(
++                "Third-party provider in use. Switch to OpenAI to manage accounts.",
++            )),
++            Self::Changed => Some(text(
++                "Provider settings changed. Restart Codex to manage accounts.",
++            )),
++            Self::Unknown => Some(text(
++                "Cannot verify the OpenAI provider. Account management is disabled.",
++            )),
++        }
++    }
++}
++
++pub(crate) async fn route(config: &Config) -> Route {
++    let path = config.codex_home.join(CONFIG_TOML_FILE);
++    if config
++        .config_layer_stack
++        .get_user_config_file()
++        .is_some_and(|file| file != &path)
++        || config.chatgpt_base_url != DEFAULT_CHATGPT_BASE_URL
++        || config
++            .model_providers
++            .get(OPENAI_PROVIDER_ID)
++            .is_some_and(|p| p.base_url.is_some())
++    {
++        return Route::Unknown;
++    }
++    let disk = match tokio::fs::read_to_string(path.as_path()).await {
++        Ok(contents) => {
++            let _guard = AbsolutePathBufGuard::new(config.codex_home.as_path());
++            let Ok(disk) = toml::from_str::<ConfigToml>(&contents) else {
++                return Route::Unknown;
++            };
++            disk
++        }
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ConfigToml::default(),
++        Err(_) => return Route::Unknown,
++    };
++    classify(&config.model_provider_id, &config.model_provider, &disk)
++}
++
++fn classify(id: &str, provider: &ModelProviderInfo, disk: &ConfigToml) -> Route {
++    if disk.model_provider.as_deref().unwrap_or(OPENAI_PROVIDER_ID) != id {
++        return Route::Changed;
++    }
++    if disk.profile.is_some()
++        || disk.openai_base_url.is_some()
++        || disk
++            .chatgpt_base_url
++            .as_deref()
++            .is_some_and(|url| url != DEFAULT_CHATGPT_BASE_URL)
++    {
++        return Route::Unknown;
++    }
++    if id == OPENAI_PROVIDER_ID {
++        return match disk.model_providers.get(id) {
++            None if provider == &ModelProviderInfo::create_openai_provider(None) => Route::Official,
++            _ => Route::Unknown,
++        };
++    }
++    if disk.model_providers.get(id) != Some(provider) {
++        return Route::Changed;
++    }
++    if provider.gateway_oauth.is_some()
++        || provider.auth.is_some()
++        || provider.aws.is_some()
++        || provider.http_headers.is_some()
++        || provider.env_http_headers.is_some()
++        || provider.query_params.is_some()
++        || provider.model_catalog_url.is_some()
++        || provider.usage_url.is_some()
++        || provider.credential_file.is_some()
++        || provider.project_id.is_some()
++        || provider.location.is_some()
++    {
++        return Route::Unknown;
++    }
++    if id == "custom"
++        && matches!(provider.name.as_str(), "custom" | "OpenAI")
++        && provider.base_url.is_none()
++        && provider_uses_first_party_auth_path(provider)
++    {
++        return Route::Official;
++    }
++    let Some(url) = provider
++        .base_url
++        .as_deref()
++        .and_then(|s| Url::parse(s).ok())
++    else {
++        return Route::Unknown;
++    };
++    let Some(domain) = url.domain() else {
++        return Route::Unknown;
++    };
++    let host = domain.trim_end_matches('.');
++    if url.scheme() != "https"
++        || !url.username().is_empty()
++        || url.password().is_some()
++        || url.query().is_some()
++        || url.fragment().is_some()
++        || !host.contains('.')
++        || [
++            "localhost",
++            "local",
++            "internal",
++            "lan",
++            "openai.com",
++            "chatgpt.com",
++        ]
++        .iter()
++        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
++    {
++        return Route::Unknown;
++    }
++    let Ok(key) = provider.api_key() else {
++        return Route::Unknown;
++    };
++    match key
++        .as_ref()
++        .or(provider.experimental_bearer_token.as_deref())
++    {
++        Some(token)
++            if !token.trim().is_empty() && !token.trim().eq_ignore_ascii_case("PROXY_MANAGED") =>
++        {
++            Route::Independent
++        }
++        _ => Route::Unknown,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn default_and_ccs_mirror_require_matching_settings() {
++        let native = ModelProviderInfo::create_openai_provider(None);
++        let mut disk = ConfigToml::default();
++        assert_eq!(classify("openai", &native, &disk), Route::Official);
++        disk.openai_base_url = Some("https://api.example.com".into());
++        assert_eq!(classify("openai", &native, &disk), Route::Unknown);
++        disk.openai_base_url = None;
++        disk.model_provider = Some("custom".into());
++        assert_eq!(classify("openai", &native, &disk), Route::Changed);
++        for name in ["custom", "OpenAI"] {
++            let mirror = ModelProviderInfo {
++                name: name.into(),
++                requires_openai_auth: true,
++                ..Default::default()
++            };
++            disk.model_providers.insert("custom".into(), mirror.clone());
++            assert_eq!(classify("custom", &mirror, &disk), Route::Official);
++            disk.model_providers.get_mut("custom").unwrap().base_url =
++                Some("https://api.example.com".into());
++            assert_eq!(classify("custom", &mirror, &disk), Route::Changed);
++        }
++    }
++
++    #[test]
++    fn require_external_endpoint_and_separate_credential() {
++        for (url, token, expected) in [
++            (
++                "https://api.example.com",
++                Some("synthetic"),
++                Route::Independent,
++            ),
++            ("https://api.example.com", None, Route::Unknown),
++            ("http://api.example.com", Some("synthetic"), Route::Unknown),
++            (
++                "https://test.chatgpt.com",
++                Some("synthetic"),
++                Route::Unknown,
++            ),
++            (
++                "https://api.example.com",
++                Some("PROXY_MANAGED"),
++                Route::Unknown,
++            ),
++            ("https://localhost", Some("synthetic"), Route::Unknown),
++            ("https://127.0.0.1", Some("synthetic"), Route::Unknown),
++            ("https://[::1]", Some("synthetic"), Route::Unknown),
++            ("https://api.openai.com", Some("synthetic"), Route::Unknown),
++            (
++                "https://gateway.example.com",
++                Some("synthetic"),
++                Route::Independent,
++            ),
++        ] {
++            let provider = ModelProviderInfo {
++                name: "custom".into(),
++                requires_openai_auth: true,
++                base_url: Some(url.into()),
++                experimental_bearer_token: token.map(Into::into),
++                ..Default::default()
++            };
++            let disk = ConfigToml {
++                model_provider: Some("custom".into()),
++                model_providers: [("custom".into(), provider.clone())].into(),
++                ..Default::default()
++            };
++            assert_eq!(classify("custom", &provider, &disk), expected);
++        }
++    }
++}

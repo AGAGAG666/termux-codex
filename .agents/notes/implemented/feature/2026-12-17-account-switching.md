@@ -6,6 +6,8 @@ Status: implemented
 
 用户需要更换当前登录，同时保留其他登录和本地对话。两个登录可能属于同一工作区。只按工作区查找会选错退出对象，直接替换磁盘凭证还可能让运行中的服务继续使用原登录。
 
+CC Switch（CCS）切到第三方服务时可以保留官方登录，也可以用 `custom` 表示使用官方登录的统一历史配置。仅凭本机保存着 ChatGPT 登录或服务商 ID，无法判断当前对话使用哪套凭证。
+
 ## Decision
 
 [账号补丁](../../../../patches/account-switching.patch)在 `codex --no-daemon` 的嵌入式服务里管理已保存的 ChatGPT 登录。`/account` 添加账号只提供网页登录和设备码登录。每条登录独立保存，操作按登录 ID 定位，工作区另行校验。[查询额度与失效重登](2026-12-18-account-usage.md)沿用这个区分。
@@ -18,15 +20,26 @@ Status: implemented
 | `/logout` | 选择一条登录并确认。先移除该记录，再尝试撤销其授权。退出当前登录时，若还有其他登录，先切换到选定的接替账号。退出最后一条后关闭 CLI。 |
 | 命令行 `codex logout` | 仍按全部登录处理，不能用来代替单账号退出。 |
 
+## 服务商与账号管理
+
+TUI 保留两条命令，在处理 `AccountMenu` 和 `Logout` 事件时核对当前对话、运行配置与磁盘上的 `config.toml`。检查覆盖确认后的操作和直接退出分支。已识别的服务商切换会提示重启，第三方或无法确认的配置会提示禁用原因。命令行 `codex logout` 不经过此入口。
+
+`provider_guard` 放行内置默认 OpenAI 和符合官方认证条件的 CCS 配置。后者的 ID 为 `custom`，名称为 `custom` 或 `OpenAI`，沿用默认地址和官方认证，不附加独立凭据或自定义请求头。切换时保留官方登录不会让第三方地址获得账号管理权限。
+
 ## Alternatives considered
 
 - 用外部工具替换凭证可以复用现成的账号管理界面，但外部写入无法协调当前进程的任务、草稿和服务重启。
 - 统一退出所有账号只需一次操作，却要求用户重新登录原本想保留的账号。
+- 一律禁用 `custom` 判断简单，却会锁住用 CCS 统一历史的官方登录。只检查是否已登录又会放行保留官方凭据的第三方配置。
 
 ## Consequences
 
 切换需要重启，能否恢复某条对话仍取决于访问权限，详见[本地历史列表](2026-12-16-local-history.md)。切到接替账号与退出原账号分两步完成。若后一步无法确认，不能假定原账号已经退出，应重新打开 `/account` 检查。
 
+在 CCS 改写配置后，旧进程可以阻止误退账号。判断偏保守，指定 `profile` 或覆盖官方地址也会限制管理入口。CCS 更改官方配置的写法时，需要重新核对 `classify` 的识别条件。
+
 ## 验证
 
 用 `logout_targets_logins_even_when_accounts_share_a_workspace` 检查同工作区下选中的登录 ID，用 `saved_account_switch_and_rollback_preserve_independent_logins` 检查切换和回滚。界面验证另覆盖有草稿时拒绝切换、退出非当前登录、选择接替账号及最后一个账号退出。
+
+`default_and_ccs_mirror_require_matching_settings` 检查默认配置、CCS 官方配置及磁盘变化。用隔离配置在打开确认框后切换服务商，再确认退出，检查原登录仍在。
