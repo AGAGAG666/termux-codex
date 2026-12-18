@@ -47,6 +47,8 @@ jobs:
     if: needs.plan.outputs.candidate != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+    env:
+      TERMUX_DOCKER_RUN_EXTRA_ARGS: --volume ${{ github.workspace }}/.cargo-cache:/home/builder/.cargo
     outputs:
       version: ${{ steps.recipe.outputs.version }}
       localization: ${{ steps.compile.outputs.localization }}
@@ -91,14 +93,18 @@ jobs:
           sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
           df -h .
 
-      - name: Verify V8 cache writes from the Termux builder
+      - name: Verify V8 cache and localization writes from the Termux builder
         working-directory: termux-packages
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/.cargo-cache/termux-v8"
-          export TERMUX_DOCKER_RUN_EXTRA_ARGS="--volume $GITHUB_WORKSPACE/.cargo-cache:/home/builder/.cargo"
-          ./scripts/run-docker.sh sh -ec 'echo ready > "$HOME/.cargo/termux-v8/.write-test"'
-          grep -Fx ready "$GITHUB_WORKSPACE/.cargo-cache/termux-v8/.write-test"
-          rm "$GITHUB_WORKSPACE/.cargo-cache/termux-v8/.write-test"
+          mkdir -p "$GITHUB_WORKSPACE/.cargo-cache"/{termux-v8,localization}
+          ./scripts/run-docker.sh sh -ec '
+            echo ready > "$HOME/.cargo/termux-v8/.write-test"
+            echo ready > "$HOME/.cargo/localization/.write-test"'
+          for dir in termux-v8 localization; do
+            probe="$GITHUB_WORKSPACE/.cargo-cache/$dir/.write-test"
+            grep -Fx ready "$probe"
+            rm "$probe"
+          done
 
       - name: Build V8, Codex and Code Mode host
         id: compile
@@ -108,7 +114,7 @@ jobs:
         with:
           name: localization-report
           if-no-files-found: error
-          path: termux-packages/packages/codex/localization.json
+          path: localization.json
 
       - name: Verify package and both Android executables
         working-directory: termux-packages/output

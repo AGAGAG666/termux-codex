@@ -100,7 +100,7 @@ def prepare():
     cp -R "$TERMUX_PKG_TMPDIR/rusty_v8_prefix/." "$cache/"''',
         "termux_step_make() {": """termux_step_make() {
     local builder="$TERMUX_PKG_BUILDER_DIR"
-    local retry="$builder/localization-retry"
+    local retry="$HOME/.cargo/localization/retry"
     if [[ ! -f "$retry" ]]; then
         (
             cd ..
@@ -108,12 +108,12 @@ def prepare():
             patch --batch --forward --fuzz=0 -p1 < "$builder/localization.diff"
             echo scan_failed > "$retry"
             cp "$builder/zh-CN.json" codex-rs/tui/src/zh-CN.json
-            python3 "$builder/localize.py" scan "$builder/zh-CN.json" "$builder/localization.json"
+            python3 "$builder/localize.py" scan "$builder/zh-CN.json" "$HOME/.cargo/localization/scan.json"
             echo build_failed > "$retry"
         )
     fi""",
         "termux_step_make_install() {": '''termux_step_make_install() {
-    rm -f "$TERMUX_PKG_BUILDER_DIR/localization-retry"''',
+    rm -f "$HOME/.cargo/localization/retry"''',
     }
     for anchor, replacement in hooks.items():
         if text.splitlines().count(anchor) != 1:
@@ -126,24 +126,24 @@ def prepare():
 
 def build():
     command = ["./scripts/run-docker.sh", "./build-package.sh", "-a", "aarch64", "-I", "-j", "3"]
-    retry = recipe.parent / "localization-retry"
-    report = recipe.parent / "localization.json"
+    state = Path(".cargo-cache/localization")
+    retry = state / "retry"
     result = subprocess.run([*command, "codex"], cwd="termux-packages")
-    if result.returncode:
-        if not retry.exists():
-            result.check_returncode()
-        reason = retry.read_text().strip()
+    if result.returncode and not retry.exists():
+        result.check_returncode()
+    reason = retry.read_text().strip() if result.returncode else None
+    data = (dict(unmatched=[], invalid=[]) if reason in ("patch_conflict", "scan_failed")
+            else json.loads((state / "scan.json").read_text()))
+    if reason:
         print(f"::warning::Localization {reason}. Rebuilding with the four feature patches only.", flush=True)
-        data = json.loads(report.read_text()) if reason == "build_failed" else dict(unmatched=[], invalid=[])
         data.update(status="fallback", reason=reason)
-        report.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         # A fresh Termux build clears the source, target and packaging directories before extraction.
         subprocess.run([*command, "-f", "codex"], cwd="termux-packages", check=True)
-    summary = json.loads(report.read_text())
+    Path("localization.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     for key in ("unmatched", "invalid"):
-        summary[key] = len(summary[key])
+        data[key] = len(data[key])
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-        print("localization=" + json.dumps(summary), file=out)
+        print("localization=" + json.dumps(data), file=out)
 
 
 {"plan": plan, "prepare": prepare, "build": build}[sys.argv[1]]()
