@@ -40,11 +40,24 @@ jobs:
           # A scheduled run may have waited for another build to publish upstream.json.
           ref: ${{ github.event_name == 'schedule' && github.ref || github.sha }}
           persist-credentials: false
+      - name: Check distribution and UI contracts
+        run: python3 -B -m unittest discover -s tests
       - name: Check stable Codex and Termux recipe
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/sync.py plan
+      - name: Prepare next snapshot
+        if: steps.plan.outputs.candidate != ''
+        id: snapshot
+        env:
+          CANDIDATE: ${{ steps.plan.outputs.candidate }}
+        run: python3 .github/scripts/sync.py snapshot
+      - name: Check the new source before building
+        if: steps.snapshot.outputs.new != ''
+        env:
+          CODEX_SNAPSHOT: ${{ steps.snapshot.outputs.new }}
+        run: python3 -B -m unittest discover -s tests -k Snapshot
 
   build:
     needs: plan
@@ -199,10 +212,16 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.plan.outputs.revision }}
+          fetch-depth: 0
       - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
         with:
           name: codex-aarch64
           path: dist
+      - name: Recreate the checked snapshot without executing upstream tests
+        id: snapshot
+        env:
+          CANDIDATE: ${{ needs.plan.outputs.candidate }}
+        run: python3 .github/scripts/sync.py snapshot
       - name: Record verified upstream versions and publish installer
         shell: bash
         env:
@@ -210,6 +229,8 @@ jobs:
           CANDIDATE: ${{ needs.plan.outputs.candidate }}
           VERSION: ${{ needs.build.outputs.version }}
           LOCALIZATION: ${{ needs.build.outputs.localization }}
+          OLD_SNAPSHOT: ${{ steps.snapshot.outputs.old }}
+          NEW_SNAPSHOT: ${{ steps.snapshot.outputs.new }}
         run: |
           deb="codex_${VERSION}_aarch64.deb"
           cd dist
@@ -227,9 +248,16 @@ jobs:
             '. + {package: $version, package_sha256: $digest, localization: $localization}' <<< "$CANDIDATE" > upstream.json
           git add -- upstream.json
           git diff --cached --check
+          if [[ -n "$NEW_SNAPSHOT" ]]; then
+            mv -- "$NEW_SNAPSHOT" upstream/
+            git rm -qr -- "$OLD_SNAPSHOT"
+            git add -f -- "upstream/${NEW_SNAPSHOT##*/}"
+          fi
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
             commit -m "Update Termux Codex to $VERSION [skip ci]"
+          base=$(gh release view --json tagName --jq .tagName)
+          python3 .github/scripts/release_notes.py "$base" HEAD > "$RUNNER_TEMP/release.md"
           git push origin HEAD:refs/heads/main
           gh release create "termux-$VERSION" "dist/$deb" "dist/$deb.sha256" \
             --target "$(git rev-parse HEAD)" --title "Termux Codex $VERSION · ARM64" \
-            --notes "Termux ARM64 自定义构建，包含本地会话列表、Tab 输入预测与空会话退出修复。用 codex --no-daemon 启动后，/account 可添加、手动切换或移除非当前 ChatGPT 账号。切换会重启 CLI。/logout 可选择退出一个账号，退出当前账号时先选接替账号，退出最后一个账号后关闭 CLI。命令行 codex logout 仍会退出全部账号。预测默认开启，可设置 CODEX_TAB_PREDICTIONS=0 关闭，模型调用可能消耗额度。已校验包版本、架构、Android 链接器和 SHA-256。未做真机运行测试。构建记录见 $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            --notes-file "$RUNNER_TEMP/release.md"

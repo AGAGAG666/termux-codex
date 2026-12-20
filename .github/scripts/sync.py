@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import tomllib
@@ -65,6 +66,39 @@ def plan():
         print("lock=" + hashlib.sha256(lock).hexdigest(), file=out)
         print("v8=" + hashlib.sha256(json.dumps(v8, sort_keys=True).encode()).hexdigest(), file=out)
     print(f"Codex {version}, Termux {termux}, localhistory{serial}")
+
+
+def snapshot():
+    info = json.loads(os.environ["CANDIDATE"])
+    previous = json.loads(Path("upstream.json").read_text())["codex"]
+    version = info["codex"]
+    if version == previous:
+        return
+    if not all(re.fullmatch(r"\d+\.\d+\.\d+", v) for v in (previous, version)):
+        sys.exit("Invalid snapshot version")
+    old = Path("upstream", f"codex-rust-v{previous}")
+    if list(old.parent.glob("codex-rust-v*")) != [old]:
+        sys.exit("Expected exactly the snapshot recorded in upstream.json")
+
+    archive = Path("codex.tar.gz")
+    if not archive.exists():
+        subprocess.run(["curl", "-fsSL", "--retry", "2", info["source"], "-o", archive], check=True)
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != info["sha256"]:
+        sys.exit("Snapshot archive checksum mismatch")
+
+    # Keep the incoming tree outside upstream until the publish job commits it.
+    stage = Path("snapshot")
+    stage.mkdir()
+    incoming = stage / f"codex-rust-v{version}"
+    with tarfile.open(archive) as source:
+        source.extractall(stage, filter="data")
+    if list(stage.iterdir()) != [incoming] or not (incoming / "codex-rs/Cargo.lock").is_file():
+        sys.exit("Unexpected Codex source tree")
+    subprocess.run(["git", "apply", "--no-index", f"--directory={incoming}",
+                    "patches/snapshot-audit.patch"], check=True)
+    with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        print(f"old={old}", file=out)
+        print(f"new={incoming}", file=out)
 
 
 def prepare():
@@ -203,4 +237,4 @@ def progress():
     worker.join()
 
 
-{"plan": plan, "prepare": prepare, "build": build, "progress": progress}[sys.argv[1]]()
+{"plan": plan, "snapshot": snapshot, "prepare": prepare, "build": build, "progress": progress}[sys.argv[1]]()

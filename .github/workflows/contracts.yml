@@ -1,0 +1,13 @@
+name: Repository contracts
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Check distribution and UI contracts
+        run: python3 -B -m unittest discover -s tests

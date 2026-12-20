@@ -1,0 +1,599 @@
+diff --git a/codex-rs/code-mode-host/AGENTS.md b/codex-rs/code-mode-host/AGENTS.md
+deleted file mode 100644
+index 3efe7dc..0000000
+--- a/codex-rs/code-mode-host/AGENTS.md
++++ /dev/null
+@@ -1,3 +0,0 @@
+-# Tests
+-
+-Do not use timeouts or sleeps to synchronize tests. Wait for explicit signals or observable state; let the test runner enforce test-case timeouts.
+diff --git a/codex-rs/core/src/config/schema.md b/codex-rs/core/src/config/schema.md
+deleted file mode 100644
+index 101c57b..0000000
+--- a/codex-rs/core/src/config/schema.md
++++ /dev/null
+@@ -1,11 +0,0 @@
+-# Config JSON Schema
+-
+-We generate a JSON Schema for `~/.codex/config.toml` from the `ConfigToml` type
+-and commit it at `codex-rs/core/config.schema.json` for editor integration.
+-
+-When you change any fields included in `ConfigToml` (or nested config types),
+-regenerate the schema:
+-
+-```
+-just write-config-schema
+-```
+diff --git a/codex-rs/docs/bazel.md b/codex-rs/docs/bazel.md
+index 4304bbe..03f7e96 100644
+--- a/codex-rs/docs/bazel.md
++++ b/codex-rs/docs/bazel.md
+@@ -33,43 +33,6 @@ Ordinary local `bazel` and `just` invocations run locally. The checked-in
+ Bazel configuration does not define third-party remote cache or execution
+ endpoints.
+
+-## Evolving the setup
+-
+-When you add or change Rust dependencies, update the Cargo.toml/Cargo.lock as normal.
+-Then refresh the Bzlmod lockfile from the repo root:
+-
+-```bash
+-just bazel-lock-update
+-```
+-
+-This runs `bazel mod deps --lockfile_mode=update` and updates `MODULE.bazel.lock` if needed.
+-Commit the lockfile changes along with your Cargo lockfile update.
+-
+-To verify lockfile alignment locally (the same check CI runs), use:
+-
+-```bash
+-just bazel-lock-check
+-```
+-
+-In some cases, an upstream crate may need a patch or a `crate.annotation` in `../MODULE.bzl`
+-to have it build in Bazel's sandbox or make it cross-compilation-friendly. If you see issues,
+-feel free to ping zbarsky or mbolin.
+-
+-When you add a new crate or binary:
+-
+-1. Add it to the Cargo workspace as usual.
+-2. Create a `BUILD.bazel` that calls `codex_rust_crate` (see nearby crates for
+-   examples).
+-3. If a dependency needs special handling (compile/runtime data, additional binaries
+-   for integration tests, env vars, etc) you may need to adjust the parameters to
+-   `codex_rust_crate` to configure it.
+-   One common customization is setting `test_tags = ["no-sandbox]` to run the test
+-   unsandboxed. Prefer to avoid it, but it is necessary in some cases such as when the
+-   test itself uses Seatbelt (the sandbox does as well, and it cannot be nested).
+-   To limit the blast radius, consider isolating such tests to a separate crate.
+-
+-If you see build issue and are not sure how to apply the proper customizations, feel free to ping zbarsky or mbolin.
+-
+ ## References
+
+ - Bazel overview: https://bazel.build/
+diff --git a/codex-rs/docs/protocol_v1.md b/codex-rs/docs/protocol_v1.md
+deleted file mode 100644
+index 76cf3af..0000000
+--- a/codex-rs/docs/protocol_v1.md
++++ /dev/null
+@@ -1,191 +0,0 @@
+-Overview of Protocol defined in [protocol.rs](../protocol/src/protocol.rs) and [agent.rs](../core/src/agent.rs).
+-
+-The goal of this document is to define terminology used in the system and explain the expected behavior of the system.
+-
+-NOTE: The code might not completely match this spec. There are a few minor changes that need to be made after this spec has been reviewed, which will not alter the existing TUI's functionality.
+-
+-## Entities
+-
+-These are entities exit on the codex backend. The intent of this section is to establish vocabulary and construct a shared mental model for the `Codex` core system.
+-
+-0. `Model`
+-   - In our case, this is the Responses REST API
+-1. `Codex`
+-   - The core engine of codex
+-   - Runs locally, either in a background thread or separate process
+-   - Communicated to via a queue pair – SQ (Submission Queue) / EQ (Event Queue)
+-   - Takes user input, makes requests to the `Model`, executes commands and applies patches.
+-2. `Session`
+-   - The `Codex`'s current configuration and state
+-   - `Codex` starts with no `Session`, and it is initialized by `Op::ConfigureSession`, which should be the first message sent by the UI.
+-   - The current `Session` can be reconfigured with additional `Op::ConfigureSession` calls.
+-   - Any running execution is aborted when the session is reconfigured.
+-3. `Task`
+-   - A `Task` is `Codex` executing work in response to user input.
+-   - `Session` has at most one `Task` running at a time.
+-   - Receiving user turn input starts a `Task`
+-   - Consists of a series of `Turn`s
+-   - The `Task` executes to until:
+-     - The `Model` completes the task and there is no output to feed into an additional `Turn`
+-     - Additional user-turn input aborts the current task and starts a new one
+-     - UI interrupts with `Op::Interrupt`
+-     - Fatal errors are encountered, eg. `Model` connection exceeding retry limits
+-     - Blocked by user approval (executing a command or patch)
+-4. `Turn`
+-   - One cycle of iteration in a `Task`, consists of:
+-     - A request to the `Model` - (initially) prompt + (optional) `last_response_id`, or (in loop) previous turn output
+-     - The `Model` streams responses back in an SSE, which are collected until "completed" message and the SSE terminates
+-     - `Codex` then executes command(s), applies patch(es), and outputs message(s) returned by the `Model`
+-     - Pauses to request approval when necessary
+-   - The output of one `Turn` is the input to the next `Turn`
+-   - A `Turn` yielding no output terminates the `Task`
+-
+-The term "UI" is used to refer to the application driving `Codex`. This may be the CLI / TUI chat-like interface that users operate, or it may be a GUI interface like a VSCode extension. The UI is external to `Codex`, as `Codex` is intended to be operated by arbitrary UI implementations.
+-
+-When a `Turn` completes, the `response_id` from the `Model`'s final `response.completed` message is stored in the `Session` state to resume the thread given the next user turn. The `response_id` is also returned in the `EventMsg::TurnComplete` to the UI, which can be used to fork the thread from an earlier point by providing it in a future user turn.
+-
+-Since only 1 `Task` can be run at a time, for parallel tasks it is recommended that a single `Codex` be run for each thread of work.
+-
+-## Interface
+-
+-- `Codex`
+-  - Communicates with UI via a `SQ` (Submission Queue) and `EQ` (Event Queue).
+-- `Submission`
+-  - These are messages sent on the `SQ` (UI -> `Codex`)
+-  - Has an string ID provided by the UI, referred to as `sub_id`
+-  - `Op` refers to the enum of all possible `Submission` payloads
+-  - In the current codebase these are primarily in-process Rust types rather than a stable serde wire contract
+-    - This enum is `non_exhaustive`; variants can be added at future dates
+-- `Event`
+-  - These are messages sent on the `EQ` (`Codex` -> UI)
+-  - Each `Event` has a non-unique ID, matching the `sub_id` from the user-turn op that started the current task.
+-  - `EventMsg` refers to the enum of all possible `Event` payloads
+-    - This enum is `non_exhaustive`; variants can be added at future dates
+-    - It should be expected that new `EventMsg` variants will be added over time to expose more detailed information about the model's actions.
+-
+-For complete documentation of the `Op` and `EventMsg` variants, refer to [protocol.rs](../protocol/src/protocol.rs). Some example payload types:
+-
+-- `Op`
+-
+-  - `Op::UserTurn` – Any input from the user to kick off a `Turn`, including full per-turn context such as cwd, model, sandbox, approval policy, and optional `approvals_reviewer`
+-  - `Op::Interrupt` – Interrupts a running turn
+-  - `Op::ExecApproval` – Approve or deny code execution
+-
+-- `EventMsg`
+-  - `EventMsg::AgentMessage` – Messages from the `Model`
+-  - `EventMsg::AgentMessageContentDelta` – Streaming assistant text
+-  - `EventMsg::PlanDelta` – Streaming proposed plan text when the model emits a `<proposed_plan>` block in plan mode
+-  - `EventMsg::ExecApprovalRequest` – Request approval from user to execute a command
+-  - `EventMsg::RequestUserInput` – Request user input for a tool call (questions can include options plus `isOther` to add a free-form choice)
+-  - `EventMsg::TurnStarted` – Turn start metadata including `model_context_window` and `collaboration_mode_kind`
+-  - `EventMsg::TurnComplete` – A turn completed successfully
+-  - `EventMsg::Error` – A turn stopped with an error
+-  - `EventMsg::Warning` – A non-fatal warning that the client should surface to the user
+-  - `EventMsg::TurnComplete` – Contains a `response_id` bookmark for last `response_id` executed by the turn. This can be used to continue the turn at a later point in time, perhaps with additional user input.
+-
+-### UserInput items
+-
+-`Op::UserTurn` content items can include:
+-
+-- `text` – Plain text plus optional UI text elements.
+-- `image` / `local_image` – Image inputs.
+-- `skill` – Explicit skill selection (`name`, `path` to `SKILL.md`).
+-- `mention` – Explicit app/connector selection (`name`, `path` in `app://{connector_id}` form).
+-
+-Note: For v1 wire compatibility, `EventMsg::TurnStarted` and `EventMsg::TurnComplete` serialize as `task_started` / `task_complete`. The deserializer accepts both `task_*` and `turn_*` tags.
+-
+-The `response_id` returned from each turn matches the OpenAI `response_id` stored in the API's `/responses` endpoint. It can be stored and used in future `Sessions` to resume threads of work.
+-
+-## Transport
+-
+-Can operate over any transport that supports bi-directional streaming. - cross-thread channels - IPC channels - stdin/stdout - TCP - HTTP2 - gRPC
+-
+-Events still serialize cleanly to newline-delimited JSON for non-framed transports, such as stdin/stdout and TCP. Submission payloads should be treated as implementation details unless a specific transport owns an explicit adapter.
+-
+-## Example Flows
+-
+-Sequence diagram examples of common interactions. In each diagram, some unimportant events may be eliminated for simplicity.
+-
+-### Basic UI Flow
+-
+-A single user input, followed by a 2-turn task
+-
+-```mermaid
+-sequenceDiagram
+-    box UI
+-    participant user as User
+-    end
+-    box Daemon
+-    participant codex as Codex
+-    participant session as Session
+-    participant task as Task
+-    end
+-    box Rest API
+-    participant agent as Model
+-    end
+-    user->>codex: Op::ConfigureSession
+-    codex-->>session: create session
+-    codex->>user: Event::SessionConfigured
+-    user->>session: Op::UserTurn
+-    session-->>+task: start task
+-    task->>user: Event::TurnStarted
+-    task->>agent: prompt
+-    agent->>task: response (exec)
+-    task->>-user: Event::ExecApprovalRequest
+-    user->>+task: Op::ExecApproval::Allow
+-    task->>user: Event::ExecStart
+-    task->>task: exec
+-    task->>user: Event::ExecStop
+-    task->>user: Event::TurnComplete
+-    task->>agent: stdout
+-    agent->>task: response (patch)
+-    task->>task: apply patch (auto-approved)
+-    task->>agent: success
+-    agent->>task: response<br/>(msg + completed)
+-    task->>user: Event::AgentMessage
+-    task->>user: Event::TurnComplete
+-    task->>-user: Event::TurnComplete
+-```
+-
+-### Task Interrupt
+-
+-Interrupting a task and continuing with additional user input.
+-
+-```mermaid
+-sequenceDiagram
+-    box UI
+-    participant user as User
+-    end
+-    box Daemon
+-    participant session as Session
+-    participant task1 as Task1
+-    participant task2 as Task2
+-    end
+-    box Rest API
+-    participant agent as Model
+-    end
+-    user->>session: Op::UserTurn
+-    session-->>+task1: start task
+-    task1->>user: Event::TurnStarted
+-    task1->>agent: prompt
+-    agent->>task1: response (exec)
+-    task1->>task1: exec (auto-approved)
+-    task1->>user: Event::TurnComplete
+-    task1->>agent: stdout
+-    task1->>agent: response (exec)
+-    task1->>task1: exec (auto-approved)
+-    user->>task1: Op::Interrupt
+-    task1->>-user: Event::Error("interrupted")
+-    user->>session: Op::UserTurn w/ response bookmark
+-    session-->>+task2: start task
+-    task2->>user: Event::TurnStarted
+-    task2->>agent: prompt + Task1 last_response_id
+-    agent->>task2: response (exec)
+-    task2->>task2: exec (auto-approve)
+-    task2->>user: Event::TurnComplete
+-    task2->>agent: stdout
+-    agent->>task2: msg + completed
+-    task2->>user: Event::AgentMessage
+-    task2->>user: Event::TurnComplete
+-    task2->>-user: Event::TurnComplete
+-```
+diff --git a/codex-rs/exec-server/src/sandbox_integrity/AGENTS.md b/codex-rs/exec-server/src/sandbox_integrity/AGENTS.md
+deleted file mode 100644
+index 74cc78f..0000000
+--- a/codex-rs/exec-server/src/sandbox_integrity/AGENTS.md
++++ /dev/null
+@@ -1,48 +0,0 @@
+-# Sandbox integrity: scope and review contract
+-
+-Runtime integrity checks are paused at the shared runner entry point. Do not
+-perform dependency discovery, policy preparation, checks, or telemetry during
+-command execution. The checker implementation and isolated tests remain for now;
+-the command-launch failure/timeout integration test is ignored while paused.
+-
+-When enabled, these checks emit telemetry only. Findings and preparation errors must
+-not change sandbox construction, permissions, approvals, or command execution.
+-Supported backends are Seatbelt, bubblewrap, and MXC; legacy Windows is out of scope.
+-
+-## Responsibilities
+-
+-- Backends supply complete dependency inventories and interpret the request's
+-  original filesystem policy: resolve command temp directories and MXC volumes,
+-  and reuse the backend's deny-glob expansion where enforcement expands globs.
+-- The runner prepares dependency facts and invokes each checker per dependency.
+-  Checkers remain independent of inventories and telemetry.
+-  Blocking work runs on the blocking pool with a five-second caller timeout.
+-  Timeouts use the existing check metric (`dependency=preparation`, `outcome=error`,
+-  `error_kind=timeout`). Late results are discarded; cancelling the blocking task
+-  or its scanner subprocess is deferred.
+-- Telemetry derives bounded tags from the policy, dependency facts, and checker
+-  results. Never emit paths, environment values, or error text.
+-  A missing metrics client disables emission, never the checks themselves.
+-  Use the process-global metrics client; separately injected clients in programs
+-  embedding Codex are outside this phase's scope.
+-
+-## Deliberate approximation
+-
+-Honor the basic read/write/deny rules. Do not reconstruct native enforcement or
+-audit OS ACLs. Additional backend protections can produce false positives;
+-additional write grants (such as Seatbelt scratch access) can produce false
+-negatives. Backend glob/symlink nuances and writable hard-link aliases are not
+-fully modeled. The separate glob scan can differ from enforcement's snapshot.
+-Metrics describe observed checker outcomes, not accuracy or missed violations.
+-
+-These are accepted limitations of this phase, not requests to duplicate backend
+-implementations. Review against this scope. Regressions in explicit policy
+-handling, executor context, or reporting remain actionable; this is not a blanket
+-exemption for false positives or false negatives.
+-
+-## Eligibility
+-
+-Skip `SandboxOverride::EscalatedSandboxWithRestrictions` before preparation or
+-telemetry: these approved escalations retain only deny-read restrictions.
+-An ordinary configured `:root = write` policy with denials is still checked.
+-Do not infer approval from policy shape.
+diff --git a/codex-rs/exec-server/src/sandbox_integrity/runner.rs b/codex-rs/exec-server/src/sandbox_integrity/runner.rs
+index a46a694..e91bf41 100644
+--- a/codex-rs/exec-server/src/sandbox_integrity/runner.rs
++++ b/codex-rs/exec-server/src/sandbox_integrity/runner.rs
+@@ -1,6 +1,6 @@
+ //! Prepare the policy and dependency facts, then run checks per dependency.
+ //! Runtime checks are paused; retain the implementation for isolated tests.
+-//! Results never affect execution. See AGENTS.md for scope and accepted approximations.
++//! Results never affect execution.
+
+ use super::backend;
+ use super::dependencies::DependencyTarget;
+diff --git a/codex-rs/ext/extension-api/notes.md b/codex-rs/ext/extension-api/notes.md
+deleted file mode 100644
+index ea170f0..0000000
+--- a/codex-rs/ext/extension-api/notes.md
++++ /dev/null
+@@ -1,16 +0,0 @@
+-Everything becomes a good contributor design, which contributors do we need?
+-
+-| Area                        | Contributors                                                        |
+-| --------------------------- | ------------------------------------------------------------------- |
+-| git attribution             | Context                                                             |
+-| memories                    | Context + Tool + Output                                             |
+-| guardian                    | Context + Request                                                   |
+-| goal                        | Tool + Runtime                                                      |
+-| image generation            | Tool + Output                                                       |
+-| skills                      | Context + Turn                                                      |
+-| personality                 | Context                                                             |
+-| plugins / apps / connectors | Context + Turn                                                      |
+-| shell snapshot              | Runtime                                                             |
+-| web search                  | Tool                                                                |
+-| AGENTS.md                   | Context (Runtime too only if you want eager refresh/cache behavior) |
+-| future sandboxing           | probably Request + Runtime                                          |
+diff --git a/codex-rs/rollout-trace/AGENTS.md b/codex-rs/rollout-trace/AGENTS.md
+deleted file mode 100644
+index 02d94d6..0000000
+--- a/codex-rs/rollout-trace/AGENTS.md
++++ /dev/null
+@@ -1,16 +0,0 @@
+-# Rollout trace
+-
+-Only the exact Codex binary that wrote a diagnostic trace bundle runs its
+-reducer. There is no cross-binary replay compatibility, even between builds
+-with identical version numbers.
+-
+-- When changing a raw event or payload, update its writer, reducer, and affected
+-  fixtures together. Do not add migrations, legacy parsers, or tests for another
+-  binary's traces. A fallback needs a case the current writer can produce, such
+-  as a recording interrupted between two events.
+-- Treat `state.json` as the consumer API and `manifest.json` identity metadata
+-  as the bundle discovery API. For every `state.json` schema change, including
+-  changes to types serialized in both raw events and reduced state, bump
+-  `REDUCED_TRACE_SCHEMA_VERSION` and consider backward compatibility for
+-  consumers. Breaking changes are allowed. Raw-only changes do not require a
+-  reduced-state version bump.
+diff --git a/codex-rs/tui/src/bottom_pane/AGENTS.md b/codex-rs/tui/src/bottom_pane/AGENTS.md
+deleted file mode 100644
+index b07fa2e..0000000
+--- a/codex-rs/tui/src/bottom_pane/AGENTS.md
++++ /dev/null
+@@ -1,12 +0,0 @@
+-# TUI bottom pane (state machines)
+-
+-When changing the paste-burst or chat-composer state machines in this folder, keep the docs in sync:
+-
+-- Update the relevant module docs (`chat_composer.rs` and/or `paste_burst.rs`) so they remain a
+-  readable, top-down explanation of the current behavior.
+-- Keep implementations/docstrings aligned unless a divergence is intentional and documented.
+-
+-Practical check:
+-
+-- After edits, sanity-check that docs mention only APIs/behavior that exist in code (especially the
+-  Enter/newline paths and `disable_paste_burst` semantics).
+diff --git a/codex-rs/tui/src/ui_tree.rs b/codex-rs/tui/src/ui_tree.rs
+index 9a368d2..54f9ec5 100644
+--- a/codex-rs/tui/src/ui_tree.rs
++++ b/codex-rs/tui/src/ui_tree.rs
+@@ -1,5 +1,4 @@
+ //! Display elements for the terminal UI and their JSON representation.
+-//! See `ui_tree/AGENTS.md` for the object deserialization rule.
+
+ mod decode;
+ mod render;
+@@ -26,7 +25,6 @@ use serde::Deserialize;
+ use serde::Serialize;
+
+ /// Version of the rendering contract shared by all UI extensions.
+-/// See `ui_tree/ui-extensions-versioning.md` when adding elements, properties, or values.
+ pub(crate) const UI_EXTENSIONS_VERSION: u32 = 1;
+
+ const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+diff --git a/codex-rs/tui/src/ui_tree/AGENTS.md b/codex-rs/tui/src/ui_tree/AGENTS.md
+deleted file mode 100644
+index 50e2f6a..0000000
+--- a/codex-rs/tui/src/ui_tree/AGENTS.md
++++ /dev/null
+@@ -1,28 +0,0 @@
+-For object-shaped UI tree types, pair `#[serde(remote = "Self")]` with
+-`impl_object_serde!` in `decode.rs`. Always decode through the `Deserialize` trait.
+-Only the guard may call the inherent `Type::deserialize`, which accepts positional arrays.
+-
+-## Rendering contract
+-
+-- For shared UI Tree behavior, use the upstream declarations for documented semantics and pinned React renders for observable behavior the declarations leave open.
+-- An intentional terminal difference needs a fixture and a short rationale. Terminal allocation uses whole cells. Preserve the current allocation and overflow policies until a behavior change has been reviewed explicitly.
+-- Bound repeated intrinsic measurements within each layout pass. Check that shared and fresh passes agree across increasing and decreasing height limits. A measurement that reaches its cap is only a lower bound. Exercise nested clamps and spacer rows with a depth sweep.
+-- Retain viewport-relative geometry. Validate run and marker bounds before clipping. Changing the origin, theme or hyperlink policy must match fresh paint without another layout. Repeated measure and paint at stable, different heights must reuse both results.
+-- Regeneration may replace recorded expectations. Run all applicable independent rendering invariants before writing any fixtures. A failed invariant must leave every fixture unchanged.
+-- Paint stays inside the supplied viewport, including when the viewport starts at a nonzero origin. Clipping and replacement preserve whole graphemes. Glyphs, whitespace, colors, modifiers, and hyperlink coverage are observable output.
+-- A complete layout whose content does not stretch with height paints the same occupied cells when given additional height. Measure-then-paint and resize-away-and-back must agree with fresh paint at the same final bounds.
+-- Keep text-local `maxLines` behavior and outer viewport overflow independently testable. Exercise their interaction with sibling allocation and styling when changing either path.
+-- Apply React parity to every fixture automatically. Keep terminal snapshot regeneration independent of browser references, exceptions and executed assertions. Test that a plausible broken rendering fails the comparison even after terminal regeneration. Give alignment cases an independent reference edge. Add negative tests for new comparison logic.
+-- Extend the bounded tree generator when adding layout behavior. Reduce failures to a named fixture and verify the regression test by reintroducing the bug after the fix.
+-- For every renderer bug, check whether the general verification suite catches it with its dedicated regression fixture excluded. Run the broken renderer, the fix, and the deliberately reintroduced bug. If the general checks miss it, strengthen the generator, invariant or comparison rule wherever practical. Report which independent check failed and any remaining blind spot.
+-- Add a small wire fixture and a full-cell expectation for a rendering fix. Test optimizations against the corresponding fresh or unoptimized behavior when changing how the renderer reuses measurements or layouts. Consumer-specific behavior belongs in that consumer’s tests.
+-
+-The visual fixtures live in `../../tests/fixtures/ui_tree/`. The [fixture guide](README.md) explains the format and regeneration workflow. Each case keeps the input, named variants, expected cells, and visual digests together. Run
+-`just test -p codex-tui --lib ui_tree::visual_fixture_tests`.
+-
+-## Layout verification
+-
+-- Observe each renderer independently under equivalent authored constraints. Normalize physical input lengths only. Never feed terminal allocations, wraps or positions into React.
+-- Use a flat list of facts keyed by numeric authored child path, local line (absent first), fixed kind order and source range or ordinal. Keep one allocation per item and a separate fact for each wrapped line. Order by identity, never screen position. Match source across wraps before comparing line and position.
+-- Distinguish allocated space, content, clipping and visible paint. Check terminal placement and ownership against the final buffer and browser boxes against rendered DOM ranges before comparing platforms. Account for overlap, whole graphemes and overflow markers. Empty space alone cannot prove an allocation.
+-- Inconsistent local evidence fails capture. Missing or ambiguous evidence is an explicit coverage limit. Record executed assertions and exact cross-platform differences independently of snapshot regeneration. A lost check requires review. Exercise allocation-only and paint-only mutations.
+diff --git a/codex-rs/tui/src/ui_tree/README.md b/codex-rs/tui/src/ui_tree/README.md
+deleted file mode 100644
+index dbd17bd..0000000
+--- a/codex-rs/tui/src/ui_tree/README.md
++++ /dev/null
+@@ -1,112 +0,0 @@
+-# UI Tree renderer review
+-
+-Each [fixture][fixtures] is a Markdown file discovered by the Rust test runner.
+-The filename identifies the fixture. Start with a fenced JSON `# Input`, then
+-add one or more `# Render(width,height) @ <blake3>` sections. The fenced text
+-under each Render heading is the expected terminal output, including blank
+-lines. Leading spaces and blank lines between rows matter. You can omit
+-trailing spaces and blank rows at the bottom. Styled spans still include
+-their exact whitespace.
+-
+-Use `# Render(width,height) name @ <blake3>` to name another variant in the same
+-file. An optional fenced JSON `## Input` below a render overrides the shared
+-input for that variant. An optional fenced JSON `## Styles` lists styled spans
+-using `at: [column, row]` and the exact `text` at that position. The text
+-determines the span width. Optional style properties are `fg`, `bg`,
+-`modifiers`, and `href`. The digest covers the generated preview's dimensions
+-and decoded RGB pixels. For a new variant, start with a digest of 64 zeroes
+-and an empty text fence, then run the regeneration command below.
+-
+-Run the fixtures and generate a local HTML report from the repository root:
+-
+-```sh
+-python3 codex-rs/tui/tools/ui_tree/ui_tree_review.py /tmp/ui-tree-review.html
+-```
+-
+-The report uses `uv` with the same pinned rasterizer as regeneration.
+-It embeds the PNGs, lists changed variants first and exits unsuccessfully
+-on a cell or digest mismatch. A failed test run still reports the other
+-variants. Use `--bazel-testlogs bazel-testlogs` to inspect existing captures.
+-Rust lists the variants discovered in this run in `expected.json` alongside
+-the captures. Missing, duplicate or unexpected captures make the report
+-incomplete and fail verification. This inventory is generated locally and
+-does not restrict adding or removing fixtures.
+-
+-CI reuses captures from the GNU Linux Bazel tests of the candidate merge
+-revision. The same required job verifies its snapshots and
+-digests. For the optional before images, CI reconstructs the checked-in
+-base cells and verifies their pixel digests. A missing or broken base
+-preview leaves the candidate checks in force. No base build is required.
+-
+-The HTML report and PR comment share per-variant failures and the first
+-changed cell property. For example, a changed link destination remains
+-visible after regeneration even when its pixels match the base. An
+-incomplete run records its errors in `incomplete.json` and cannot supply a
+-verified `captures.json`. Keep failures distinct from intentional changes.
+-
+-The publisher runs on the default branch and treats artifacts as untrusted
+-data. It checks the live PR revisions, tested merge parents and run attempt
+-before updating one comment. A clean run retires earlier warnings.
+-
+-After changing the input, viewport, or renderer, regenerate the expected text,
+-styles, and digest from the actual terminal cells. Review the generated diff
+-and rerun the tests normally to check the new expectations:
+-
+-```sh
+-UI_TREE_REGENERATE=1 just test -p codex-tui --lib ui_tree::visual_fixture_tests::render_fixtures
+-```
+-
+-Only `UI_TREE_REGENERATE=1` accepts new expectations. Leave the variable unset
+-or set it to `0` for comparison. Other values fail before rendering. Regeneration
+-still checks glyph widths, viewport translation and containment before writing.
+-
+-The Rust test extracts text and style runs in both modes. In regeneration
+-mode it uses `uv` to run the preview rasterizer for the pixel digests, then
+-writes the Markdown fixtures. Both modes use a fixed dark truecolor palette
+-so that theme-dependent styles are reproducible in a terminal and in CI.
+-In both modes each variant also checks measure-then-render, resize away
+-and back, and rendering at a nonzero viewport origin.
+-
+-### Automatic React comparisons
+-
+-Every Markdown variant participates. Rust resolves the input and viewport,
+-paints the terminal and exports the actual cells. A normal Cargo fixture run
+-uses Python 3 (standard library only) to compare those cells offline. GNU Linux
+-Bazel CI runs the same verifier on the collected captures. The browser runs
+-only during a deliberate reference refresh.
+-
+-`web-parity.json` pins the browser profile, viewport, tree, measured glyphs
+-and preview identity for each variant. Terminal regeneration cannot rewrite
+-it or the two files in `fixture-layout/`. The assertion inventory records
+-the rules executed per case and path. The exception baseline pins both
+-sides of each known difference and any limits on the available evidence.
+-New, changed and resolved differences, lost or gained checks, mismatched
+-inputs and missing captures all require review.
+-
+-The verifier compares visible text in screen order, line membership and
+-starts, comparable cell positions, whitespace, emphasis and link destinations.
+-Terminal cells do not identify which child painted them. Root checks protect
+-the final screen, including indented continuations. Independent verification
+-of child rectangles and ownership requires renderer tracing. Uncertain
+-clipping and non-cell glyph advances are reported as limits.
+-
+-The rasterizer uses the [GNU Unifont 16.0.04 bitmaps][source].
+-The [font directory][font] includes the upstream README and SIL Open Font
+-License 1.1 with its copyright notice.
+-
+-[fixtures]: ../../tests/fixtures/ui_tree
+-[font]: ../../tools/ui_tree/vendor/unifont
+-[source]: https://unifoundry.com/pub/unifont/unifont-16.0.04/font-builds/unifont-16.0.04.hex.gz
+-
+-### Row allocation evidence
+-
+-The test build records each row child's start and width during final placement.
+-The same layout paints the captured cells. The verifier matches children by
+-authored path and compares the start relative to the parent content box and
+-the width against Chromium. A fractional browser coordinate permits either
+-adjacent cell. An integral coordinate must match exactly.
+-
+-An allocation does not establish which child painted a glyph. The separate
+-ownership limitation still applies. When preparation drops or combines
+-children, the trace skips ambiguous paths. Removing a previously measured
+-slot loses its two assertions and fails verification.
+diff --git a/codex-rs/tui/src/ui_tree/ui-extensions-versioning.md b/codex-rs/tui/src/ui_tree/ui-extensions-versioning.md
+index 40e06bc..2307329 100644
+--- a/codex-rs/tui/src/ui_tree/ui-extensions-versioning.md
++++ b/codex-rs/tui/src/ui_tree/ui-extensions-versioning.md
+@@ -9,25 +9,3 @@ the first version that supports each element, property, and named string value.
+ A provider can use a feature when its entry is at or below the client version.
+ Use the types for valid combinations. The manifest does not describe numeric
+ limits, free-form strings, or layout behavior.
+-
+-## Updating the rendering contract
+-
+-1. Increment `UI_EXTENSIONS_VERSION` in [ui_tree.rs](../ui_tree.rs) once per
+-   PR that adds capabilities. A version can also introduce new combinations
+-   of existing properties without adding names. Keep earlier inputs working.
+-2. Update the UI tree types and run `just write-ui-extensions-versioning`
+-   from the repository root. Commit the generated files. The generator reads
+-   the renderer version and TypeScript `Element` union exported by Rust.
+-   The current manifest supplies the first versions of existing entries.
+-3. If another PR changes the manifest first, take the target branch's manifest
+-   as the starting point, bump the renderer version again and regenerate.
+-   Git treats concurrent edits to the renderer manifest as a conflict.
+-   To regenerate against the target after fetching it, use e.g.
+-   `UI_EXTENSIONS_BASE=origin/main just write-ui-extensions-versioning`.
+-
+-CI compares the proposed manifest with the merge target. Existing names must
+-remain at their original versions. Every addition gets the new renderer
+-version. CI also checks the bundled copy and TypeScript reference. Changes
+-to valid combinations and rendering behavior need separate tests.
+-
+-Versions advance independently of CLI releases. No release snapshot is needed.
