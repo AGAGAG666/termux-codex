@@ -2,6 +2,12 @@
 
 > 个人自用分支
 
+## 安装
+
+```bash
+curl -fsSL https://mcag.top | bash
+```
+
 ## 已实现
 
 - **输入预测功能** 
@@ -16,6 +22,12 @@
 # Just a personal-use Codex fork
 
 > Personal use branch
+
+## Installation
+
+```bash
+curl -fsSL https://mcag.top | bash
+```
 
 ## Implemented
 
