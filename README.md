@@ -14,6 +14,7 @@ curl -fsSL https://mcag.top/codex | bash
 - **跨账号显示私有历史会话**
 - **中英文切换**
 - **多账号管理**
+- **语音功能**
 
 ## Fix
 - **空会话记录修复** : 修复退出钩子额外创建空会话文件的问题
@@ -35,6 +36,7 @@ curl -fsSL https://mcag.top/codex | bash
 - **Cross-account display of private history sessions**
 - **Chinese/English toggle**
 - **Multi-account management**
+- **voice feature**
 
 ## Fix
 - **Empty session record fix** : Fixed the issue where the exit hook additionally creates empty session files
