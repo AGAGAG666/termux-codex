@@ -15,6 +15,7 @@ on:
       - patches/composer-predictions.patch
       - patches/empty-session-end.patch
       - patches/account-switching.patch
+      - patches/android-voice.patch
 
 permissions:
   contents: read
@@ -127,7 +128,7 @@ jobs:
             rm "$probe"
           done
 
-      - name: Build V8, Codex and Code Mode host
+      - name: Build V8, Codex, Code Mode and voice hosts
         id: compile
         shell: bash
         env:
@@ -164,13 +165,17 @@ jobs:
           test "$(dpkg-deb -f "$deb" Version)" = "$VERSION"
           test "$(dpkg-deb -f "$deb" Architecture)" = aarch64
           dpkg-deb -x "$deb" "$RUNNER_TEMP/verify"
-          for name in codex codex-code-mode-host; do
+          for name in codex codex-code-mode-host codex-voice-host; do
             bin="$RUNNER_TEMP/verify/data/data/com.termux/files/usr/bin/$name"
             test -x "$bin"
             readelf -h "$bin" | grep AArch64
             readelf -lW "$bin" | grep -F /system/bin/linker64
             readelf -d "$bin" | grep NEEDED
           done
+          voice="$RUNNER_TEMP/verify/data/data/com.termux/files/usr/bin/codex-voice-host"
+          readelf -d "$voice" | grep NEEDED | grep -F 'libopus.so'
+          readelf -d "$voice" | grep -E 'RUNPATH|RPATH' | grep -F '/data/data/com.termux/files/usr/lib'
+          dpkg-deb -f "$deb" Depends | grep -w libopus
           sha256sum "$deb" | tee "$deb.sha256"
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

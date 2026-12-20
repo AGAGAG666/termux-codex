@@ -1,0 +1,1203 @@
+--- a/codex-rs/realtime-webrtc/src/client.rs
++++ b/codex-rs/realtime-webrtc/src/client.rs
+@@ -49,6 +49,9 @@
+             Self::HelperStartup => "voice helper could not start",
+             Self::RuntimeInitialization => "voice audio runtime could not initialize",
+             Self::Transport => "voice transport could not connect",
++            #[cfg(target_os = "android")]
++            Self::AudioDevices => "Android voice could not open audio. Check microphone permission and the active audio route.",
++            #[cfg(not(target_os = "android"))]
+             Self::AudioDevices => {
+                 "voice audio devices could not open; check microphone and speaker setup"
+             }
+@@ -194,6 +197,39 @@
+         Ok(self)
+     }
+
++    #[cfg(target_os = "android")]
++    pub(crate) fn android_helper() -> Result<PathBuf> {
++        let path = std::env::current_exe()?
++            .canonicalize()?
++            .with_file_name("codex-voice-host");
++        ensure!(
++            path.is_file() && path.canonicalize()? == path,
++            "missing physical voice helper"
++        );
++        Ok(path)
++    }
++
++    pub async fn connect_installed(build_commit: &str) -> Result<Self> {
++        #[cfg(target_os = "android")]
++        {
++            let path = Self::android_helper()?;
++            let root = path
++                .parent()
++                .and_then(std::path::Path::parent)
++                .ok_or_else(|| anyhow::anyhow!("missing Termux prefix"))?
++                .to_owned();
++            Self::spawn(root, path, build_commit).await
++        }
++        #[cfg(not(target_os = "android"))]
++        {
++            let package = codex_install_context::InstallContext::current()
++                .package_layout
++                .as_ref()
++                .ok_or_else(|| anyhow::anyhow!("voice package unavailable"))?;
++            Self::connect(package, build_commit).await
++        }
++    }
++
+     pub async fn connect(package: &CodexPackageLayout, build_commit: &str) -> Result<Self> {
+         let root = package.package_dir.as_path().canonicalize()?;
+         let name = if cfg!(windows) {
+@@ -206,6 +242,10 @@
+             path.canonicalize()? == path,
+             "voice helper must be inside the physical package"
+         );
++        Self::spawn(root, path, build_commit).await
++    }
++
++    async fn spawn(root: PathBuf, path: PathBuf, build_commit: &str) -> Result<Self> {
+         let environment = child_environment(std::env::vars_os());
+         #[cfg(target_os = "linux")]
+         let environment = {
+--- a/codex-rs/realtime-webrtc/src/session.rs
++++ b/codex-rs/realtime-webrtc/src/session.rs
+@@ -84,14 +84,22 @@
+     /// Check package availability without loading native code or touching any audio device.
+     /// Linux packages may pair a musl application with a GNU helper; startup checks host loading.
+     pub fn is_supported() -> bool {
+-        cfg!(any(
+-            target_os = "macos",
+-            target_os = "linux",
+-            all(windows, target_env = "msvc")
+-        )) && codex_install_context::InstallContext::current()
+-            .package_layout
+-            .as_ref()
+-            .is_some_and(|package| package_has_runtime(package.package_dir.as_path()))
++        #[cfg(target_os = "android")]
++        {
++            VoiceHost::android_helper().is_ok()
++                && std::path::Path::new("/system/lib64/libaaudio.so").is_file()
++        }
++        #[cfg(not(target_os = "android"))]
++        {
++            cfg!(any(
++                target_os = "macos",
++                target_os = "linux",
++                all(windows, target_env = "msvc")
++            )) && codex_install_context::InstallContext::current()
++                .package_layout
++                .as_ref()
++                .is_some_and(|package| package_has_runtime(package.package_dir.as_path()))
++        }
+     }
+
+     /// Called off the UI thread. Cancellation also owns startup before a handle is returned.
+@@ -100,10 +108,6 @@
+         selection: AudioDeviceSelection,
+         call: VoiceCall,
+     ) -> Result<StartedRealtimeWebrtcSession> {
+-        let package = codex_install_context::InstallContext::current()
+-            .package_layout
+-            .clone()
+-            .ok_or_else(|| anyhow::anyhow!("voice package unavailable"))?;
+         let build_commit = codex_build_info::BuildInfo::get().build_commit().to_owned();
+         let (sender, receiver) = mpsc::channel(/*buffer*/ 8);
+         let (offer, result) = blocking::sync_channel(/*bound*/ 1);
+@@ -144,7 +148,7 @@
+                     report_failure(ConnectionError::Transport, call.claim().await)?;
+                     let host = report_failure(
+                         ConnectionError::HelperStartup,
+-                        VoiceHost::connect(&package, &build_commit).await,
++                        VoiceHost::connect_installed(&build_commit).await,
+                     )?;
+                     let host = report_failure(
+                         ConnectionError::RuntimeInitialization,
+@@ -181,6 +185,7 @@
+ }
+
+ // Availability is not proof of runtime integrity, device access, or session connectivity.
++#[cfg(any(not(target_os = "android"), test))]
+ fn package_has_runtime(package: &std::path::Path) -> bool {
+     let voice = package.join("codex-resources/voice");
+     let (helper, runtime) = if cfg!(target_os = "macos") {
+--- a/codex-rs/realtime-webrtc/tests/common/mod.rs
++++ b/codex-rs/realtime-webrtc/tests/common/mod.rs
+@@ -82,6 +82,8 @@
+         &source,
+         &root.join("codex-resources/voice/bin").join(HELPER),
+     )?;
++    #[cfg(target_os = "android")]
++    codex_utils_cargo_bin::copy_executable(&source, &root.join("bin").join(HELPER))?;
+     let mut child = Command::new(root.join("bin").join(APP))
+         .args(["--exact", test, "--nocapture"])
+         .current_dir(root)
+--- a/codex-rs/tui/src/app/realtime_settings.rs
++++ b/codex-rs/tui/src/app/realtime_settings.rs
+@@ -129,12 +129,7 @@
+         let origin = self.active_thread_id();
+         tokio::spawn(async move {
+             let result = async {
+-                let package = codex_install_context::InstallContext::current()
+-                    .package_layout
+-                    .as_ref()
+-                    .ok_or_else(|| anyhow::anyhow!("voice package unavailable"))?;
+-                let mut host = codex_realtime_webrtc::VoiceHost::connect(
+-                    package,
++                let mut host = codex_realtime_webrtc::VoiceHost::connect_installed(
+                     codex_build_info::BuildInfo::get().build_commit(),
+                 )
+                 .await?;
+--- a/codex-rs/tui/src/chatwidget/realtime.rs
++++ b/codex-rs/tui/src/chatwidget/realtime.rs
+@@ -339,8 +339,7 @@
+
+         if !RealtimeWebrtcSession::is_supported() {
+             self.add_error_message(
+-                "Voice requires macOS, an MSVC-based Windows build, or a glibc-based Linux build."
+-                    .to_string(),
++                "Voice requires a supported audio runtime and a matching codex-voice-host.".to_string(),
+             );
+             return;
+         }
+--- a/codex-rs/voice-host/Cargo.toml
++++ b/codex-rs/voice-host/Cargo.toml
+@@ -38,6 +38,11 @@
+ rubato = { version = "=5.0.0", default-features = false }
+ sonora = { version = "=0.2.0", default-features = false }
+
++[target.'cfg(target_os = "android")'.dependencies]
++crossbeam-queue = "0.3.12"
++rubato = { version = "=5.0.0", default-features = false }
++sonora = { version = "=0.2.0", default-features = false }
++
+ [dev-dependencies]
+ anyhow = { workspace = true }
+ codex-install-context = { workspace = true }
+--- /dev/null
++++ b/codex-rs/voice-host/src/android_devices.rs
+@@ -0,0 +1,333 @@
++//! Android uses the system default mono route. A single worker owns both
++//! AAudio streams, Opus state, the reorder window and all partial writes.
++
++#[path = "device_buffers.rs"]
++mod buffers;
++#[path = "capture_worker.rs"]
++mod capture_worker;
++#[path = "android_playout.rs"]
++mod playout;
++#[path = "processing.rs"]
++mod processing;
++
++#[cfg(test)]
++#[path = "playback.rs"]
++mod playback;
++#[cfg(test)]
++const LINUX_48K_PERIOD: u32 = 3840;
++
++use std::io;
++use std::rc::Rc;
++use std::sync::Arc;
++use std::sync::atomic::Ordering;
++use std::time::Duration;
++use std::time::Instant;
++
++use buffers::BLOCK;
++use buffers::Buffers;
++use buffers::Frame;
++use buffers::FramePacker;
++use buffers::Playback;
++use capture_worker::CaptureWorker;
++use codex_realtime_webrtc::AudioControls;
++use codex_realtime_webrtc::AudioDevice;
++use codex_realtime_webrtc::AudioDeviceKind;
++use codex_realtime_webrtc::AudioDeviceSelection;
++use codex_realtime_webrtc::AudioState;
++
++use crate::audio_track::AudioTrack;
++use crate::incoming::ReceivedRtp;
++use crate::runtime::RATE;
++use crate::runtime::Runtime;
++use crate::runtime::Stream;
++use crate::service_failure::ServiceFailure;
++
++const MAX_CAPTURE_AGE: Duration = Duration::from_secs(1);
++const INPUT: &str = "Android default microphone";
++const OUTPUT: &str = "Android default speaker";
++const CAPTURE: usize = 4096;
++const OUTPUT_BLOCK: usize = 480;
++
++pub(super) fn list_devices(kind: AudioDeviceKind) -> io::Result<Vec<AudioDevice>> {
++    Ok(vec![AudioDevice {
++        name: match kind {
++            AudioDeviceKind::Input => INPUT,
++            AudioDeviceKind::Output => OUTPUT,
++        }
++        .into(),
++        channels: 1,
++        is_default: true,
++    }])
++}
++
++pub(super) struct Devices {
++    runtime: Rc<Runtime>,
++    input: Option<Stream>,
++    output: Option<Stream>,
++    speaker: Option<Speaker>,
++    worker: CaptureWorker,
++}
++
++impl Devices {
++    pub(super) fn open(selection: AudioDeviceSelection, runtime: &Rc<Runtime>) -> io::Result<Self> {
++        if selection.microphone.is_some_and(|name| name != INPUT)
++            || selection.speaker.is_some_and(|name| name != OUTPUT)
++            || selection.channel.is_some_and(|channels| {
++                channels.is_empty() || channels.iter().any(|channel| channel.get() != 1)
++            })
++        {
++            return Err(io::Error::other("selected Android audio route unavailable"));
++        }
++        let processor = processing::Processor::new(RATE, RATE).map_err(io::Error::other)?;
++        processor
++            .validate_callback_timing(CAPTURE as u32, OUTPUT_BLOCK as u32)
++            .map_err(io::Error::other)?;
++        // Probe both routes after negotiation. Neither stream starts until its
++        // first enabling control, and each later unmute uses a fresh input.
++        Ok(Self {
++            runtime: runtime.clone(),
++            input: Some(runtime.open(true)?),
++            output: Some(runtime.open(false)?),
++            speaker: None,
++            worker: CaptureWorker {
++                buffers: Arc::new(Buffers::new(RATE, RATE)),
++                processor,
++                pending: Default::default(),
++            },
++        })
++    }
++
++    pub(super) fn take_state(&self) -> io::Result<AudioState> {
++        self.worker.buffers.take_state()
++    }
++
++    pub(super) fn set_controls(&mut self, controls: AudioControls) -> io::Result<()> {
++        let buffers = self.worker.buffers.clone();
++        let microphone = buffers.microphone.load(Ordering::Acquire);
++        let speaker = buffers.speaker.load(Ordering::Acquire);
++        self.worker.set_controls(controls)?;
++        if controls.microphone_muted {
++            self.input = None;
++            while buffers.capture.pop().is_some() {}
++            buffers.microphone_peak.store(0, Ordering::Release);
++        }
++        if controls.speaker_suppressed {
++            self.output = None;
++            self.speaker = None;
++            while buffers.playback.pop().is_some() {}
++            while buffers.rendered.pop().is_some() {}
++            buffers.queued.store(0, Ordering::Release);
++            buffers.speaker_peak.store(0, Ordering::Release);
++            self.worker.processor.reset_render();
++        }
++        if !controls.microphone_muted && microphone != buffers.microphone.load(Ordering::Acquire) {
++            let mut input = match self.input.take() {
++                Some(stream) => stream,
++                None => self.runtime.open(true)?,
++            };
++            input.start()?;
++            self.input = Some(input);
++        }
++        if !controls.speaker_suppressed && speaker != buffers.speaker.load(Ordering::Acquire) {
++            let mut output = match self.output.take() {
++                Some(stream) => stream,
++                None => self.runtime.open(false)?,
++            };
++            output.start()?;
++            self.output = Some(output);
++            self.speaker = Some(Speaker::new()?);
++        }
++        Ok(())
++    }
++
++    pub(super) fn receive(&mut self, packet: ReceivedRtp) -> io::Result<()> {
++        if let Some(speaker) = &mut self.speaker {
++            speaker
++                .playout
++                .push(packet.sequence, packet.timestamp, packet.at, packet.data);
++        }
++        Ok(())
++    }
++
++    pub(super) async fn service(&mut self, audio: &mut AudioTrack) -> io::Result<usize> {
++        let buffers = &self.worker.buffers;
++        if let (Some(output), Some(speaker)) = (&mut self.output, &mut self.speaker) {
++            speaker.service(output, buffers)?;
++        }
++        let generation = buffers.microphone.load(Ordering::Acquire);
++        if generation.is_multiple_of(2)
++            && let Some(input) = &mut self.input
++        {
++            let mut samples = [0.0; CAPTURE];
++            let count = input.read(&mut samples)?;
++            if count > 0 {
++                let age = input.delay()? + Duration::from_secs_f64(count as f64 / f64::from(RATE));
++                let at = Instant::now()
++                    .checked_sub(age)
++                    .ok_or_else(|| io::Error::other(ServiceFailure::Device))?;
++                for (index, chunk) in samples[..count].chunks(BLOCK).enumerate() {
++                    let frame = frame(chunk, at, index, generation);
++                    if chunk.iter().any(|sample| !sample.is_finite()) {
++                        return Err(io::Error::other(ServiceFailure::Capture));
++                    }
++                    buffers
++                        .microphone_peak
++                        .fetch_max(peak(chunk), Ordering::Relaxed);
++                    if buffers.capture.push(frame).is_err() {
++                        buffers.capture_dropped.store(true, Ordering::Release);
++                        break;
++                    }
++                }
++            }
++        }
++        self.worker.service(audio, Instant::now).await
++    }
++}
++
++fn frame(samples: &[f32], start: Instant, index: usize, generation: u64) -> Frame {
++    let mut frame = Frame {
++        samples: [0.0; BLOCK],
++        len: samples.len(),
++        at: start + Duration::from_secs_f64((index * BLOCK) as f64 / f64::from(RATE)),
++        generation,
++    };
++    frame.samples[..samples.len()].copy_from_slice(samples);
++    frame
++}
++
++fn peak(samples: &[f32]) -> u16 {
++    let peak = samples
++        .iter()
++        .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
++    (peak.min(1.0) * f32::from(u16::MAX)) as u16
++}
++
++struct Speaker {
++    playout: playout::Playout,
++    playback: Playback,
++    state: OutputState,
++    pcm: [f32; OUTPUT_BLOCK],
++    offset: usize,
++}
++
++impl Speaker {
++    fn new() -> io::Result<Self> {
++        Ok(Self {
++            playout: playout::Playout::new()
++                .map_err(|_| io::Error::other(ServiceFailure::Playout))?,
++            playback: Playback::default(),
++            state: OutputState::default(),
++            pcm: [0.0; OUTPUT_BLOCK],
++            offset: OUTPUT_BLOCK,
++        })
++    }
++
++    fn prepare(&mut self, buffers: &Buffers, now: Instant) -> io::Result<()> {
++        // AAudio can accept fewer frames than offered. Never overwrite an
++        // unconsumed tail or advance echo cancellation ahead of actual writes.
++        if self.offset < OUTPUT_BLOCK {
++            return Ok(());
++        }
++        if buffers.queued.load(Ordering::Acquire) < OUTPUT_BLOCK as u32 {
++            let mut decoded = [0.0; 5760];
++            let count = self
++                .playout
++                .decode(now, &mut decoded)
++                .map_err(|_| io::Error::other(ServiceFailure::Playout))?;
++            let generation = buffers.speaker.load(Ordering::Acquire);
++            for (index, chunk) in decoded[..count].chunks(BLOCK).enumerate() {
++                buffers
++                    .push_playback(frame(chunk, now, index, generation))
++                    .map_err(|_| io::Error::other(ServiceFailure::Playout))?;
++            }
++        }
++        for sample in &mut self.pcm {
++            *sample = self.playback.next(buffers).unwrap_or(0.0);
++        }
++        self.offset = 0;
++        Ok(())
++    }
++
++    fn service(&mut self, stream: &mut Stream, buffers: &Buffers) -> io::Result<()> {
++        self.prepare(buffers, Instant::now())?;
++        let at = Instant::now() + stream.delay()?;
++        let pcm = &self.pcm[self.offset..];
++        let written = stream.write(pcm)?;
++        render_output(
++            &pcm[..written],
++            1,
++            f64::from(RATE),
++            at,
++            buffers,
++            &mut self.state,
++        );
++        self.offset += written;
++        Ok(())
++    }
++}
++
++#[derive(Default)]
++struct OutputState {
++    reference: FramePacker,
++}
++
++fn render_output(
++    data: &[f32],
++    _channels: usize,
++    rate: f64,
++    at: Instant,
++    buffers: &Buffers,
++    state: &mut OutputState,
++) {
++    let generation = buffers.speaker.load(Ordering::Acquire);
++    buffers
++        .speaker_peak
++        .fetch_max(peak(data), Ordering::Relaxed);
++    for (index, chunk) in data.chunks(BLOCK).enumerate() {
++        if !state
++            .reference
++            .push(frame(chunk, at, index, generation), rate, &buffers.rendered)
++        {
++            state.reference.reset();
++            buffers.render_dropped.store(true, Ordering::Release);
++            break;
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::android_opus::Application;
++    use crate::android_opus::Channels;
++    use crate::android_opus::Encoder;
++
++    #[test]
++    fn partial_speaker_writes_preserve_pcm_until_consumed() {
++        let now = Instant::now();
++        let buffers = Buffers::new(RATE, RATE);
++        buffers.set_speaker_disabled(false).unwrap();
++        let mut speaker = Speaker::new().unwrap();
++        let mut encoder = Encoder::new(48_000, Channels::Mono, Application::Voip).unwrap();
++        let mut data = [0; 1275];
++        let pcm: [f32; 960] = std::array::from_fn(|i| (i as f32 * 0.0576).sin() * 0.2);
++        let length = encoder.encode_float(&pcm, &mut data).unwrap();
++        speaker.playout.push(1, 0, now, data[..length].to_vec());
++        let audible = now + Duration::from_millis(60);
++        speaker.prepare(&buffers, audible).unwrap();
++        let first = speaker.pcm;
++        assert!(first.iter().any(|sample| sample.abs() > 0.01));
++        speaker.offset = 80;
++        speaker.prepare(&buffers, audible).unwrap();
++        assert_eq!(speaker.pcm, first);
++        assert_eq!(speaker.offset, 80);
++        assert_eq!(buffers.queued.load(Ordering::Acquire), 480);
++        speaker.offset = OUTPUT_BLOCK;
++        speaker.prepare(&buffers, audible).unwrap();
++        assert_eq!(buffers.queued.load(Ordering::Acquire), 0);
++        assert_ne!(speaker.pcm, first);
++        speaker.offset = OUTPUT_BLOCK;
++        speaker.prepare(&buffers, audible).unwrap();
++        assert_eq!(speaker.pcm, [0.0; OUTPUT_BLOCK]);
++    }
++}
+--- /dev/null
++++ b/codex-rs/voice-host/src/android_opus.rs
+@@ -0,0 +1,136 @@
++//! Termux ships libopus. Every codec belongs to the single media worker.
++
++use std::ffi::c_void;
++use std::ptr::NonNull;
++
++#[link(name = "opus")]
++unsafe extern "C" {
++    fn opus_encoder_create(rate: i32, channels: i32, mode: i32, error: *mut i32) -> *mut c_void;
++    fn opus_encoder_destroy(encoder: *mut c_void);
++    fn opus_encode_float(
++        encoder: *mut c_void,
++        pcm: *const f32,
++        frames: i32,
++        output: *mut u8,
++        capacity: i32,
++    ) -> i32;
++    fn opus_decoder_create(rate: i32, channels: i32, error: *mut i32) -> *mut c_void;
++    fn opus_decoder_destroy(decoder: *mut c_void);
++    fn opus_decode_float(
++        decoder: *mut c_void,
++        input: *const u8,
++        length: i32,
++        output: *mut f32,
++        frames: i32,
++        fec: i32,
++    ) -> i32;
++}
++
++pub(crate) enum Channels {
++    Mono = 1,
++}
++
++pub(crate) enum Application {
++    Voip = 2048,
++}
++
++pub(crate) struct Encoder(NonNull<c_void>);
++
++impl Encoder {
++    pub(crate) fn new(rate: i32, channels: Channels, mode: Application) -> Result<Self, ()> {
++        // SAFETY: The optional status pointer may be null. Creation returns null on error.
++        NonNull::new(unsafe {
++            opus_encoder_create(rate, channels as i32, mode as i32, std::ptr::null_mut())
++        })
++        .map(Self)
++        .ok_or(())
++    }
++
++    pub(crate) fn encode_float(&mut self, pcm: &[f32], data: &mut [u8]) -> Result<usize, ()> {
++        // SAFETY: Mono has one sample per frame. Both slices live through the synchronous call.
++        let n = unsafe {
++            opus_encode_float(
++                self.0.as_ptr(),
++                pcm.as_ptr(),
++                pcm.len().try_into().map_err(|_| ())?,
++                data.as_mut_ptr(),
++                data.len().try_into().map_err(|_| ())?,
++            )
++        };
++        usize::try_from(n).map_err(|_| ())
++    }
++}
++
++impl Drop for Encoder {
++    fn drop(&mut self) {
++        // SAFETY: The encoder is uniquely owned and destroyed exactly once.
++        unsafe { opus_encoder_destroy(self.0.as_ptr()) }
++    }
++}
++
++pub(crate) struct Decoder(NonNull<c_void>);
++
++impl Decoder {
++    pub(crate) fn new(rate: i32, channels: Channels) -> Result<Self, ()> {
++        // SAFETY: The optional status pointer may be null. Creation returns null on error.
++        NonNull::new(unsafe { opus_decoder_create(rate, channels as i32, std::ptr::null_mut()) })
++            .map(Self)
++            .ok_or(())
++    }
++
++    pub(crate) fn decode_float(
++        &mut self,
++        data: &[u8],
++        pcm: &mut [f32],
++        fec: bool,
++    ) -> Result<usize, ()> {
++        // SAFETY: A null packet asks Opus to conceal a loss. All other pointers refer
++        // to live slices with explicit byte and mono frame counts.
++        let n = unsafe {
++            opus_decode_float(
++                self.0.as_ptr(),
++                if data.is_empty() {
++                    std::ptr::null()
++                } else {
++                    data.as_ptr()
++                },
++                data.len().try_into().map_err(|_| ())?,
++                pcm.as_mut_ptr(),
++                pcm.len().try_into().map_err(|_| ())?,
++                i32::from(fec),
++            )
++        };
++        usize::try_from(n).map_err(|_| ())
++    }
++}
++
++impl Drop for Decoder {
++    fn drop(&mut self) {
++        // SAFETY: The decoder is uniquely owned and destroyed exactly once.
++        unsafe { opus_decoder_destroy(self.0.as_ptr()) }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn audio_and_muted_silence_decode_in_twenty_millisecond_frames() {
++        for gain in [0.25, 0.0] {
++            let mut encoder = Encoder::new(48_000, Channels::Mono, Application::Voip).unwrap();
++            let mut decoder = Decoder::new(48_000, Channels::Mono).unwrap();
++            let pcm: [f32; 960] = std::array::from_fn(|i| (i as f32 * 0.0576).sin() * gain);
++            let mut data = [0; 1275];
++            let n = encoder.encode_float(&pcm, &mut data).unwrap();
++            let mut output = [1.0; 960];
++            assert_eq!(
++                decoder.decode_float(&data[..n], &mut output, false),
++                Ok(960)
++            );
++            assert!(output.iter().all(|sample| sample.is_finite()));
++            assert_eq!(output.iter().any(|sample| sample.abs() > 0.01), gain != 0.0);
++            assert_eq!(decoder.decode_float(&[], &mut output, false), Ok(960));
++        }
++    }
++}
+--- /dev/null
++++ b/codex-rs/voice-host/src/android_playout.rs
+@@ -0,0 +1,148 @@
++//! Reorder a bounded window of Opus RTP, then let AAudio pace decoded PCM.
++//! Sequence and timestamp arithmetic wrap independently on the wire.
++
++use std::collections::VecDeque;
++use std::time::Duration;
++use std::time::Instant;
++
++use crate::android_opus::Channels;
++use crate::android_opus::Decoder;
++
++const LATENCY: Duration = Duration::from_millis(60);
++const STALE: Duration = Duration::from_secs(1);
++const WINDOW: usize = 64;
++
++struct Packet {
++    sequence: u16,
++    timestamp: u32,
++    at: Instant,
++    data: Vec<u8>,
++}
++
++pub(super) struct Playout {
++    decoder: Decoder,
++    packets: VecDeque<Packet>,
++    start: Option<Instant>,
++    expected: Option<(u16, u32)>,
++    deadline: Option<Instant>,
++}
++
++impl Playout {
++    pub(super) fn new() -> Result<Self, ()> {
++        Ok(Self {
++            decoder: Decoder::new(48_000, Channels::Mono)?,
++            packets: VecDeque::with_capacity(WINDOW),
++            start: None,
++            expected: None,
++            deadline: None,
++        })
++    }
++
++    pub(super) fn push(&mut self, sequence: u16, timestamp: u32, at: Instant, data: Vec<u8>) {
++        // This window owns its payloads after releasing the ingress permits.
++        if data.is_empty() || data.len() > 8192 || self.packets.len() == WINDOW {
++            return;
++        }
++        if self
++            .expected
++            .is_some_and(|(next, _)| (sequence.wrapping_sub(next) as i16) < 0)
++            || self
++                .packets
++                .iter()
++                .any(|packet| packet.sequence == sequence)
++        {
++            return;
++        }
++        let index = self
++            .packets
++            .partition_point(|packet| (packet.sequence.wrapping_sub(sequence) as i16) < 0);
++        self.packets.insert(
++            index,
++            Packet {
++                sequence,
++                timestamp,
++                at,
++                data,
++            },
++        );
++        self.start.get_or_insert(at + LATENCY);
++    }
++
++    pub(super) fn decode(&mut self, now: Instant, pcm: &mut [f32; 5760]) -> Result<usize, ()> {
++        self.packets
++            .retain(|p| now.saturating_duration_since(p.at) <= STALE);
++        let Some(first) = self.packets.front() else {
++            if self.deadline.is_none_or(|t| now > t + LATENCY) {
++                self.start = None;
++                self.deadline = None;
++            }
++            return Ok(0);
++        };
++        if self.start.is_some_and(|at| now < at) {
++            return Ok(0);
++        }
++        if let Some((sequence, timestamp)) = self.expected {
++            let gap = first.timestamp.wrapping_sub(timestamp);
++            let lost = first.sequence.wrapping_sub(sequence);
++            // Conceal up to three missing 20ms packets. Long jumps and DTX
++            // resume directly, without expanding an attacker-controlled gap.
++            if (1..=3).contains(&lost) && gap == u32::from(lost) * 960 {
++                let frames = self.decoder.decode_float(&[], &mut pcm[..960], false)?;
++                self.expected = Some((sequence.wrapping_add(1), timestamp.wrapping_add(960)));
++                self.deadline = Some(now + Duration::from_millis(20));
++                return Ok(frames);
++            }
++        }
++        let packet = self.packets.pop_front().ok_or(())?;
++        let frames = self.decoder.decode_float(&packet.data, pcm, false)?;
++        self.expected = Some((
++            packet.sequence.wrapping_add(1),
++            packet.timestamp.wrapping_add(frames as u32),
++        ));
++        self.deadline = Some(now + Duration::from_secs_f64(frames as f64 / 48_000.0));
++        Ok(frames)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::android_opus::Application;
++    use crate::android_opus::Encoder;
++
++    #[test]
++    fn reorders_wraps_discards_duplicates_and_conceals_short_losses() {
++        let mut encoder = Encoder::new(48_000, Channels::Mono, Application::Voip).unwrap();
++        let mut data = [0; 1275];
++        let n = encoder.encode_float(&[0.1; 960], &mut data).unwrap();
++        let mut queue = Playout::new().unwrap();
++        let mut pcm = [0.0; 5760];
++        let now = Instant::now();
++        for seq in [0u16, u16::MAX, 0, 2] {
++            let ts = u32::from(seq.wrapping_add(1))
++                .wrapping_mul(960)
++                .wrapping_sub(960);
++            queue.push(seq, ts, now, data[..n].to_vec());
++        }
++        assert_eq!(queue.decode(now, &mut pcm), Ok(0));
++        for seq in 0..4 {
++            assert_eq!(queue.decode(now + LATENCY, &mut pcm), Ok(960));
++            assert_eq!(queue.expected, Some((seq, u32::from(seq) * 960)));
++            assert!(pcm[..960].iter().all(|sample| sample.is_finite()));
++        }
++        queue.push(2, 1920, now, data[..n].to_vec());
++        assert_eq!(queue.decode(now + LATENCY, &mut pcm), Ok(0));
++    }
++
++    #[test]
++    fn stale_and_excess_media_do_not_extend_the_queue() {
++        let mut queue = Playout::new().unwrap();
++        let now = Instant::now();
++        for seq in 0..100 {
++            queue.push(seq, 0, now, vec![1]);
++        }
++        assert_eq!(queue.packets.len(), WINDOW);
++        assert_eq!(queue.decode(now + STALE + LATENCY, &mut [0.0; 5760]), Ok(0));
++        assert!(queue.packets.is_empty());
++    }
++}
+--- /dev/null
++++ b/codex-rs/voice-host/src/android_runtime.rs
+@@ -0,0 +1,225 @@
++//! Private AAudio bindings. The media worker owns all calls and performs
++//! nonblocking I/O so no native callback can outlive a mute or stream close.
++
++use std::ffi::c_char;
++use std::ffi::c_void;
++use std::io;
++use std::ptr;
++use std::rc::Rc;
++use std::time::Duration;
++use std::time::Instant;
++
++use libloading::Library;
++
++type Handle = *mut c_void;
++type Setter = unsafe extern "C" fn(Handle, i32);
++type Query = unsafe extern "C" fn(Handle) -> i32;
++type Counter = unsafe extern "C" fn(Handle) -> i64;
++
++pub(super) const RATE: u32 = 48_000;
++const FORMAT_PCM_FLOAT: i32 = 2;
++const USAGE_VOICE_COMMUNICATION: i32 = 2;
++const INPUT_PRESET_VOICE_COMMUNICATION: i32 = 7;
++
++pub(super) struct Runtime {
++    _library: Library,
++    builder: unsafe extern "C" fn(*mut Handle) -> i32,
++    delete: Query,
++    direction: Setter,
++    sample_rate: Setter,
++    channels: Setter,
++    format: Setter,
++    usage: Option<Setter>,
++    preset: Option<Setter>,
++    package: Option<unsafe extern "C" fn(Handle, *const c_char)>,
++    open: unsafe extern "C" fn(Handle, *mut Handle) -> i32,
++    start: Query,
++    stop: Query,
++    close: Query,
++    set_size: unsafe extern "C" fn(Handle, i32) -> i32,
++    read: unsafe extern "C" fn(Handle, *mut c_void, i32, i64) -> i32,
++    write: unsafe extern "C" fn(Handle, *const c_void, i32, i64) -> i32,
++    written: Counter,
++    consumed: Counter,
++}
++
++fn unavailable() -> io::Error {
++    io::Error::other("Android audio unavailable")
++}
++
++impl Runtime {
++    pub(super) fn initialize() -> io::Result<Rc<Self>> {
++        // SAFETY: Only the system AAudio library is loaded. Function signatures
++        // match NDK aaudio/AAudio.h. All streams retain a reference to the library.
++        unsafe {
++            let library = Library::new("/system/lib64/libaaudio.so").map_err(|_| unavailable())?;
++            macro_rules! symbol {
++                ($name:literal) => {
++                    *library.get($name).map_err(|_| unavailable())?
++                };
++            }
++            Ok(Rc::new(Self {
++                builder: symbol!(b"AAudio_createStreamBuilder"),
++                delete: symbol!(b"AAudioStreamBuilder_delete"),
++                direction: symbol!(b"AAudioStreamBuilder_setDirection"),
++                sample_rate: symbol!(b"AAudioStreamBuilder_setSampleRate"),
++                channels: symbol!(b"AAudioStreamBuilder_setChannelCount"),
++                format: symbol!(b"AAudioStreamBuilder_setFormat"),
++                // Usage and preset were added in API 28, package identity in API 31.
++                usage: library
++                    .get(b"AAudioStreamBuilder_setUsage")
++                    .ok()
++                    .map(|f| *f),
++                preset: library
++                    .get(b"AAudioStreamBuilder_setInputPreset")
++                    .ok()
++                    .map(|f| *f),
++                package: library
++                    .get(b"AAudioStreamBuilder_setPackageName")
++                    .ok()
++                    .map(|f| *f),
++                open: symbol!(b"AAudioStreamBuilder_openStream"),
++                start: symbol!(b"AAudioStream_requestStart"),
++                stop: symbol!(b"AAudioStream_requestStop"),
++                close: symbol!(b"AAudioStream_close"),
++                set_size: symbol!(b"AAudioStream_setBufferSizeInFrames"),
++                read: symbol!(b"AAudioStream_read"),
++                write: symbol!(b"AAudioStream_write"),
++                written: symbol!(b"AAudioStream_getFramesWritten"),
++                consumed: symbol!(b"AAudioStream_getFramesRead"),
++                _library: library,
++            }))
++        }
++    }
++
++    pub(super) fn open(self: &Rc<Self>, input: bool) -> io::Result<Stream> {
++        let mut builder = ptr::null_mut();
++        let mut stream = ptr::null_mut();
++        // SAFETY: AAudio guarantees successful opens use the explicitly specified
++        // sample rate, channel count and format. Delete the builder on both paths.
++        unsafe {
++            if (self.builder)(&mut builder) != 0 {
++                return Err(unavailable());
++            }
++            (self.direction)(builder, i32::from(input));
++            (self.sample_rate)(builder, RATE as i32);
++            (self.channels)(builder, 1);
++            (self.format)(builder, FORMAT_PCM_FLOAT);
++            if let Some(package) = self.package {
++                package(builder, c"com.termux".as_ptr());
++            }
++            if input && let Some(preset) = self.preset {
++                preset(builder, INPUT_PRESET_VOICE_COMMUNICATION);
++            }
++            if !input && let Some(usage) = self.usage {
++                usage(builder, USAGE_VOICE_COMMUNICATION);
++            }
++            let status = (self.open)(builder, &mut stream);
++            (self.delete)(builder);
++            if status != 0 {
++                return Err(unavailable());
++            }
++            if !input && (self.set_size)(stream, 1920) < 0 {
++                (self.close)(stream);
++                return Err(unavailable());
++            }
++        }
++        Ok(Stream {
++            api: self.clone(),
++            handle: stream,
++            last_progress: None,
++        })
++    }
++}
++
++pub(super) struct Stream {
++    api: Rc<Runtime>,
++    handle: Handle,
++    last_progress: Option<Instant>,
++}
++
++impl Stream {
++    pub(super) fn start(&mut self) -> io::Result<()> {
++        // SAFETY: No other thread uses this open stream.
++        if unsafe { (self.api.start)(self.handle) } != 0 {
++            return Err(unavailable());
++        }
++        self.last_progress = Some(Instant::now());
++        Ok(())
++    }
++
++    pub(super) fn read(&mut self, samples: &mut [f32]) -> io::Result<usize> {
++        // SAFETY: The mono PCM slice lives through the call. Timeout zero never
++        // waits for a complete read. A negative result includes device loss.
++        let count = unsafe {
++            (self.api.read)(
++                self.handle,
++                samples.as_mut_ptr().cast(),
++                samples.len() as i32,
++                0,
++            )
++        };
++        self.progress(count)
++    }
++
++    pub(super) fn write(&mut self, samples: &[f32]) -> io::Result<usize> {
++        // SAFETY: AAudio receives the available mono frames only, with zero timeout.
++        let count = unsafe {
++            (self.api.write)(
++                self.handle,
++                samples.as_ptr().cast(),
++                samples.len() as i32,
++                0,
++            )
++        };
++        self.progress(count)
++    }
++
++    fn progress(&mut self, count: i32) -> io::Result<usize> {
++        let count = usize::try_from(count).map_err(|_| unavailable())?;
++        if count > 0 {
++            self.last_progress = Some(Instant::now());
++        }
++        if self
++            .last_progress
++            .is_none_or(|at| at.elapsed() > Duration::from_secs(2))
++        {
++            return Err(unavailable());
++        }
++        Ok(count)
++    }
++
++    pub(super) fn delay(&self) -> io::Result<Duration> {
++        // SAFETY: Both counters refer to the same live stream. Reads and writes
++        // advance independently, so an apparent negative depth means zero delay.
++        let frames = unsafe {
++            (self.api.written)(self.handle).saturating_sub((self.api.consumed)(self.handle))
++        };
++        if frames > i64::from(RATE) {
++            return Err(unavailable());
++        }
++        Ok(Duration::from_secs_f64(
++            frames.max(0) as f64 / f64::from(RATE),
++        ))
++    }
++}
++
++impl Drop for Stream {
++    fn drop(&mut self) {
++        // SAFETY: Unique ownership serializes close with every read and write.
++        unsafe {
++            if self.last_progress.is_some() {
++                (self.api.stop)(self.handle);
++            }
++            (self.api.close)(self.handle);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn resolves_system_aaudio_without_opening_streams() {
++        super::Runtime::initialize().unwrap();
++    }
++}
+--- a/codex-rs/voice-host/src/audio_track.rs
++++ b/codex-rs/voice-host/src/audio_track.rs
+@@ -2,6 +2,8 @@
+ //! elapsed time advances in whole packets so capture jitter and mute transitions preserve
+ //! the receiver's 20 ms source grid without inventing packet loss.
+
++#[cfg(target_os = "android")]
++use crate::android_opus as opus;
+ use std::sync::Arc;
+ use std::time::Duration;
+ use std::time::Instant;
+@@ -84,6 +86,7 @@
+     /// Send only synthetic silence while muted, never a device or processing buffer.
+     /// Reuse the encoded packet and pace it by the same RTP clock as live capture.
+     #[cfg(any(
++        target_os = "android",
+         target_os = "macos",
+         all(target_os = "linux", target_env = "gnu"),
+         all(windows, target_env = "msvc")
+--- a/codex-rs/voice-host/src/capture_worker_tests.rs
++++ b/codex-rs/voice-host/src/capture_worker_tests.rs
+@@ -1,6 +1,8 @@
+ use super::super::buffers::BLOCK;
+ use super::super::buffers::Frame;
+ use super::*;
++#[cfg(target_os = "android")]
++use crate::android_opus as opus;
+ use crate::audio_track::AudioTrack;
+ use crate::transport::Transport;
+ use codex_realtime_webrtc::AudioControls;
+--- a/codex-rs/voice-host/src/incoming.rs
++++ b/codex-rs/voice-host/src/incoming.rs
+@@ -18,6 +18,7 @@
+ use rtc::interceptor::TaggedPacket;
+ use rtc::sansio;
+ use rtc::shared::error::Error;
++#[cfg(not(target_os = "android"))]
+ use rtc::shared::marshal::Marshal;
+ use rtc::shared::marshal::MarshalSize;
+ use tokio::sync::OwnedSemaphorePermit;
+@@ -36,7 +37,11 @@
+ }
+
+ pub(crate) struct ReceivedRtp {
+-    data: Vec<u8>,
++    pub(crate) data: Vec<u8>,
++    #[cfg(target_os = "android")]
++    pub(crate) sequence: u16,
++    #[cfg(target_os = "android")]
++    pub(crate) timestamp: u32,
+     pub(crate) at: Instant,
+     epoch: u64,
+     _packet: OwnedSemaphorePermit,
+@@ -190,13 +195,24 @@
+         let Ok(bytes_permit) = self.state.bytes.clone().try_acquire_many_owned(size as u32) else {
+             return;
+         };
+-        let mut data = vec![0; size];
+-        if packet.marshal_to(&mut data).ok() != Some(size) {
+-            self.state.failed.store(true, Ordering::Release);
+-            return;
+-        }
++        // Android decodes Opus directly. GStreamer consumes the serialized RTP packet.
++        #[cfg(target_os = "android")]
++        let data = packet.payload.to_vec();
++        #[cfg(not(target_os = "android"))]
++        let data = {
++            let mut data = vec![0; size];
++            if packet.marshal_to(&mut data).ok() != Some(size) {
++                self.state.failed.store(true, Ordering::Release);
++                return;
++            }
++            data
++        };
+         let _ = self.sender.try_send(ReceivedRtp {
+             data,
++            #[cfg(target_os = "android")]
++            sequence: packet.header.sequence_number,
++            #[cfg(target_os = "android")]
++            timestamp: packet.header.timestamp,
+             at,
+             epoch,
+             _packet: packet_permit,
+--- a/codex-rs/voice-host/src/incoming_tests.rs
++++ b/codex-rs/voice-host/src/incoming_tests.rs
+@@ -34,6 +34,9 @@
+     let Packet::Rtp(expected) = &input.message.packet else {
+         panic!()
+     };
++    #[cfg(target_os = "android")]
++    let expected = expected.payload.clone();
++    #[cfg(not(target_os = "android"))]
+     let expected = expected.marshal().unwrap();
+     ingress.handle_read(input).unwrap();
+     let received = incoming.take().unwrap().unwrap();
+--- a/codex-rs/voice-host/src/main.rs
++++ b/codex-rs/voice-host/src/main.rs
+@@ -2,9 +2,12 @@
+ //! Queued privacy controls take priority over starting another capture batch.
+ //! The helper owns the voice lock until its media has been dropped.
+
++#[cfg(target_os = "android")]
++mod android_opus;
+ // Non-native helper targets negotiate transport but have no device backend to send audio.
+ #[cfg_attr(
+     not(any(
++        target_os = "android",
+         target_os = "macos",
+         all(target_os = "linux", target_env = "gnu"),
+         all(windows, target_env = "msvc")
+@@ -14,14 +17,17 @@
+ mod audio_track;
+ #[cfg_attr(
+     not(any(
++        target_os = "android",
+         target_os = "macos",
+         all(target_os = "linux", target_env = "gnu"),
+         all(windows, target_env = "msvc")
+     )),
+     path = "devices_unavailable.rs"
+ )]
++#[cfg_attr(target_os = "android", path = "android_devices.rs")]
+ mod devices;
+ mod incoming;
++#[cfg_attr(target_os = "android", path = "android_runtime.rs")]
+ mod runtime;
+ mod service_failure;
+ mod transport;
+@@ -122,6 +128,11 @@
+                 .as_mut()
+                 .ok_or_else(|| io::Error::other("voice peer not started"))?;
+             wait_for_control(&receiver, || {
++                #[cfg(target_os = "android")]
++                if !*peer.ready.borrow() {
++                    phase.set(HelperExitStage::Transport);
++                    return Err(io::Error::other("voice connection closed"));
++                }
+                 // Bound one pass to the ingress queue capacity so new media
+                 // cannot indefinitely postpone a waiting privacy control.
+                 for _ in 0..64 {
+@@ -174,11 +185,16 @@
+             Ok(Message::ListDevices { kind }) => Message::DeviceList {
+                 devices: devices::list_devices(kind)?,
+             },
+-            Ok(Message::OpenDevices { selection })
+-                if devices.is_none() && runtime.is_some() && answered =>
+-            {
++            Ok(Message::OpenDevices { selection }) if devices.is_none() && answered => {
++                let Some(_runtime) = runtime.as_ref() else {
++                    return Err(io::Error::other("audio runtime unavailable"));
++                };
+                 phase.set(HelperExitStage::OpenDevices);
+-                devices = Some(devices::Devices::open(selection)?);
++                devices = Some(devices::Devices::open(
++                    selection,
++                    #[cfg(target_os = "android")]
++                    _runtime,
++                )?);
+                 Message::DevicesOpened {}
+             }
+             Ok(Message::SetAudioControls { controls }) => {
+--- a/codex-rs/voice-host/src/processing.rs
++++ b/codex-rs/voice-host/src/processing.rs
+@@ -1,6 +1,8 @@
+ //! Streaming device-rate conversion, echo/noise/gain processing, and 20 ms Opus encoding.
+ //! Mute transitions and capture gaps reset history; delayed pre-unmute buffers are discarded.
+
++#[cfg(target_os = "android")]
++use crate::android_opus as opus;
+ use std::collections::VecDeque;
+ use std::time::Duration;
+ use std::time::Instant;

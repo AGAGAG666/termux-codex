@@ -31,6 +31,40 @@ class Distribution(unittest.TestCase):
                                 cwd=self.root, env=self.env, capture_output=True, text=True)
         self.assertEqual(result.returncode == 0, success, result.stderr)
 
+    def test_plan(self):
+        workflows = self.root / ".github/workflows"
+        workflows.mkdir()
+        shutil.copy(ROOT / ".github/workflows/termux.yml", workflows)
+        # The fake release API and download sentinel prevent all network use.
+        for name, cmd in {
+            "gh": 'case "$2" in *latest) echo "$RELEASE" ;; *) echo "$RECIPE" ;; esac',
+            "curl": "touch download; exit 99",
+        }.items():
+            path = self.root / name
+            path.write_text(f"#!{shutil.which('bash')}\n{cmd}\n")
+            path.chmod(0o700)
+        revision = "b" * 40
+        self.env.update(PATH=str(self.root) + os.pathsep + os.environ["PATH"], GITHUB_EVENT_NAME="schedule",
+                        RECIPE=json.dumps([{"sha": revision}]))
+        names = ["local-history", "composer-predictions", "empty-session-end", "account-switching", "android-voice"]
+        files = ["patches/localization.patch", "locales/zh-CN.json", ".github/scripts/localize.py",
+                 ".github/scripts/sync.py", ".github/workflows/termux.yml"]
+        inputs = dict(codex="1.2.3", termux=revision,
+                      patch_sha256=hashlib.sha256(b"".join((ROOT / f"patches/{n}.patch").read_bytes() for n in names)).hexdigest(),
+                      build_inputs={f: hashlib.sha256((ROOT / f).read_bytes()).hexdigest() for f in files})
+        (self.root / "upstream.json").write_text(json.dumps(inputs))
+        for tag, pre in [("rust-v1.2.2", False), ("rust-v1.2.4-alpha", False), ("rust-v1.2.4", True)]:
+            self.env["RELEASE"] = json.dumps(dict(tag_name=tag, prerelease=pre))
+            self.run_script("sync", "plan", success=False)
+        self.env["RELEASE"] = json.dumps(dict(tag_name="rust-v1.2.3", prerelease=False))
+        self.run_script("sync", "plan")
+        self.assertFalse((self.root / "download").exists())
+        self.assertFalse(self.output.exists())
+        with (self.root / "patches/local-history.patch").open("ab") as patch:
+            patch.write(b"\n")
+        self.run_script("sync", "plan", success=False)
+        self.assertTrue((self.root / "download").exists())
+
     def test_snapshot(self):
         old = self.root / "upstream/codex-rust-v1.2.3"
         old.mkdir(parents=True)
@@ -66,6 +100,120 @@ class Distribution(unittest.TestCase):
         self.assertEqual(self.output.read_text(),
                          "old=upstream/codex-rust-v1.2.3\nnew=snapshot/codex-rust-v1.2.4\n")
         self.assertEqual((old / "keep").read_text(), "original")
+
+    def test_prepare(self):
+        pkg = self.root / "termux-packages/packages/codex"
+        pkg.mkdir(parents=True)
+        script = pkg / "build.sh"
+        digest = "a" * 64
+        self.env["CANDIDATE"] = json.dumps(dict(codex="1.2.3", sha256=digest, serial=8))
+        recipe = f'''TERMUX_PKG_VERSION="1.2.3"
+TERMUX_PKG_REVISION=4
+TERMUX_PKG_DEPENDS="git, libc++, openssl"
+TERMUX_PKG_SHA256={digest}
+termux_step_pre_configure() {{
+\t__fetch_rusty_v8
+\t__install_rusty_v8
+}}
+termux_step_make() {{
+    make
+}}
+termux_step_make_install() {{
+    make install
+\t\ttarget/${{CARGO_TARGET_NAME}}/${{_folder}}/codex-code-mode-host
+}}
+'''
+        for drift in (recipe.replace(digest, "b" * 64), recipe.replace("1.2.3", "1.3.0"),
+                      recipe.replace("termux_step_make()", "changed()"), recipe + recipe):
+            script.write_text(drift)
+            self.run_script("sync", "prepare", success=False)
+            self.assertFalse(self.output.exists())
+        script.write_text(recipe)
+        self.run_script("sync", "prepare")
+        self.assertEqual(self.output.read_text(), "version=1.2.3-4.localhistory8\n")
+        subprocess.run(["bash", "-n", script], check=True)
+        prepared = script.read_text()
+        self.assertIn('TERMUX_PKG_DEPENDS="git, libc++, openssl, libopus"', prepared)
+        self.assertIn('cargo rustc -p codex-voice-host --bin codex-voice-host', prepared)
+        self.assertIn('target/${CARGO_TARGET_NAME}/${_folder}/codex-voice-host', prepared)
+        self.assertEqual((pkg / "localization.diff").read_bytes(), (ROOT / "patches/localization.patch").read_bytes())
+        parts = ("local-history", "composer-predictions", "empty-session-end", "account-switching", "android-voice")
+        self.assertEqual((pkg / "codex-local.diff").read_bytes(),
+                         b"".join((ROOT / f"patches/{name}.patch").read_bytes() for name in parts))
+
+    def test_scanner(self):
+        src = self.root / "codex-rs/tui/src"
+        src.mkdir(parents=True)
+        (src / "slash_command.rs").write_text('fn description(self) { "New description" }')
+        module = src / "resume_picker.rs"
+        code = '''fn render() {
+    const LABEL: &str = "Resume";
+    let label = Span::raw("Resume");
+    let other = Span::raw("New prompt");
+    match id { "Resume" => tr("Resume"), _ => tr("Other") }
+}
+#[cfg(test)]
+mod tests { fn check() { Span::raw("Resume"); } }
+'''
+        module.write_text(code)
+        table = self.root / "test.json"
+        invalid = {"{a} {b}": "{b} {a}", "Empty": " ", "Escape": "\x1b", "Type": 1}
+        table.write_text(json.dumps({"Resume": "恢复", **invalid}))
+        for _ in range(2):
+            self.run_script("localize", "scan", table, self.output)
+            report = json.loads(self.output.read_text())
+            self.assertEqual(set(report["invalid"]), set(invalid))
+            self.assertIn("slash_command.rs · New description", report["unmatched"])
+            self.assertIn("resume_picker.rs · New prompt", report["unmatched"])
+            self.assertEqual(module.read_text(), code.replace('raw("Resume")', 'raw(crate::localization::tr("Resume"))', 1))
+        self.run_script("localize", "scan", "locales/zh-CN.json", self.output)
+        self.assertEqual(json.loads(self.output.read_text())["invalid"], [])
+
+    def test_installer(self):
+        # Redirect the one absolute Termux prefix and expose only offline commands.
+        script = (ROOT / "install.sh").read_text().replace("/data/data/com.termux/files/usr", '"$PREFIX"')
+        tools = self.root / "bin"
+        tools.mkdir()
+        for name in ("sha256sum", "mktemp", "rm", "rmdir", "sed"):
+            (tools / name).symlink_to(shutil.which(name))
+        bash = shutil.which("bash")
+        for name, body in {
+            "dpkg": 'echo "$ARCH"',
+            "apt": 'echo "$@" >> "$HOME/calls"',
+            "codex": 'echo "$@" >> "$HOME/calls"; exit "$EXIT"',
+            "curl": '''case "$*" in
+    *latest) echo "releases/termux-$TAG" ;;
+    *sha256*) printf 'abc' | sha256sum | sed "s|-$|${4%.sha256}|" > "$4" ;;
+    *) printf %s "$PAYLOAD" > "$5" ;;
+esac''',
+        }.items():
+            task = tools / name
+            task.write_text(f"#!{bash}\n{body}\n")
+            task.chmod(0o700)
+        lib = self.root / "lib"
+        lib.mkdir()
+        self.env.update(PATH=str(tools), TMPDIR=str(self.root), PREFIX=str(self.root), TAG="1.2.3-0.localhistory8",
+                        PAYLOAD="abc", ARCH="aarch64", EXIT="0")
+        log = self.root / "calls"
+        installed = ["update", "install -y ./codex_1.2.3-0.localhistory8_aarch64.deb", "--version"]
+        for missing, change, expected, ok in [
+            ("ssl", {}, [], False), ("crypto", {}, [], False),
+            ("", dict(ARCH="x86_64"), [], False), ("", dict(TAG="preview"), ["update"], False),
+            ("", dict(PAYLOAD="bad"), ["update"], False), ("", dict(EXIT="1"), installed, False),
+            ("", {}, installed, True),
+        ]:
+            with self.subTest(missing=missing, change=change):
+                for component in ("ssl", "crypto"):
+                    path = lib / f"lib{component}.so.4"
+                    path.touch()
+                    if component == missing:
+                        path.unlink()
+                log.write_text("")
+                run = subprocess.run([bash], input=script, text=True, capture_output=True,
+                                     env=self.env | change, cwd=self.root)
+                self.assertEqual(run.returncode == 0, ok, run.stderr)
+                self.assertEqual(log.read_text().splitlines(), expected)
+                self.assertFalse(list(self.root.glob("tmp.*")))
 
 
 class Snapshot(unittest.TestCase):

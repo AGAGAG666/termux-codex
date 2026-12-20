@@ -32,7 +32,7 @@
 +                .map(|response| Some(ClientResponsePayload::AccountSessionsLogout(response))),
 +            ClientRequest::AccountSessionsRemove { params, .. } => self
 +                .account_processor
-+                .remove_saved_account(&params.session_id)
++                .remove_saved_account(params, &self.thread_processor, &self.turn_admission)
 +                .await
 +                .map(|response| Some(ClientResponsePayload::AccountSessionsRemove(response))),
              ClientRequest::AccountSessionsAdd { params, .. } => self
@@ -230,7 +230,19 @@
 +}
 --- a/codex-rs/app-server/src/request_processors/account_processor/workspace_switching.rs
 +++ b/codex-rs/app-server/src/request_processors/account_processor/workspace_switching.rs
-@@ -12,10 +12,17 @@
+@@ -3,19 +3,29 @@
+ use super::account_switching_policy::check_account_switch_policy;
+ use super::account_switching_policy::selected_commercial_workspace;
+ use super::*;
++use codex_app_server_protocol::AccountLogoutOutcome;
+ use codex_app_server_protocol::AccountSession;
+ use codex_app_server_protocol::AccountSessionWorkspace;
+ use codex_app_server_protocol::AccountSessionWorkspaceKind;
+ use codex_app_server_protocol::AccountSessionsAddParams;
+ use codex_app_server_protocol::AccountSessionsAddResponse;
+ use codex_app_server_protocol::AccountSessionsListParams;
++use codex_app_server_protocol::AccountSessionsLogoutParams;
++use codex_app_server_protocol::AccountSessionsLogoutResponse;
  use codex_app_server_protocol::AccountSessionsResponse;
  use codex_app_server_protocol::AccountSessionsSwitchParams;
  use codex_app_server_protocol::AccountSessionsSwitchResponse;
@@ -248,7 +260,7 @@
 
  impl AccountRequestProcessor {
      pub(crate) async fn list_account_sessions(
-@@ -150,7 +157,7 @@
+@@ -150,7 +160,7 @@
              });
          }
          AccountSessionsResponse {
@@ -257,7 +269,7 @@
              active_session_id,
              sessions,
          }
-@@ -168,32 +175,166 @@
+@@ -168,32 +178,193 @@
                      "Use accountSession/switch after adding an account",
                  ));
              }
@@ -359,16 +371,29 @@
 +        reauth: Reauthentication,
 +        login_id: Option<&str>,
 +    ) -> Result<(), JSONRPCErrorError> {
-+        let _pause = reauth.admission.pause().await?;
-+        reauth.threads.ensure_idle_for_account_switch().await?;
++        let _pause = if reauth.login.reauthenticating_active() {
++            let pause = reauth.admission.pause().await?;
++            reauth.threads.ensure_idle_for_account_switch().await?;
++            Some(pause)
++        } else {
++            None
++        };
 +        let mut guard = self.active_login.lock().await;
 +        if guard.as_ref().map(|login| login.login_id().to_string()).as_deref() != login_id {
 +            return Err(invalid_request("Account sign-in was cancelled"));
 +        }
-+        reauth.threads.unload_for_workspace_switch().await?;
-+        let switched = self.auth_manager.commit_reauthentication(&reauth.login)
++        if reauth.login.reauthenticating_active() {
++            reauth.threads.unload_for_workspace_switch().await?;
++        }
++        let Some(switched) = self
++            .auth_manager
++            .commit_reauthentication(&reauth.login)
 +            .await
-+            .map_err(|err| invalid_request(err.to_string()))?;
++            .map_err(|err| invalid_request(err.to_string()))?
++        else {
++            *guard = None;
++            return Ok(());
++        };
 +        let params = AccountSessionsSwitchParams {
 +            session_id: switched.accounts[0].id.clone(),
 +            account_id: switched.accounts[0].workspace_id.clone().unwrap_or_default(),
@@ -381,10 +406,10 @@
 +
 +    pub(crate) async fn logout_saved_account(
 +        &self,
-+        params: codex_app_server_protocol::AccountSessionsLogoutParams,
++        params: AccountSessionsLogoutParams,
 +        threads: &crate::request_processors::ThreadRequestProcessor,
 +        admission: &crate::turn_admission::TurnAdmission,
-+    ) -> Result<LogoutAccountResponse, JSONRPCErrorError> {
++    ) -> Result<AccountSessionsLogoutResponse, JSONRPCErrorError> {
 +        if self.active_login.lock().await.is_some() {
 +            return Err(invalid_request(
 +                "Finish or cancel the current sign-in first",
@@ -392,16 +417,20 @@
 +        }
 +        let target = self
 +            .auth_manager
-+            .saved_auth_for_logout(&params.session_id)
++            .saved_auth_for_logout(&params.session_id, params.account_id.as_deref())
 +            .await
 +            .map_err(|err| invalid_request(err.to_string()))?;
-+        let config = self
-+            .config_manager
-+            .load_account_logout_config(&self.auth_manager, Some(target.clone()), &self.config)
-+            .await;
-+        let guard = match enterprise_logout_key(Some(&target), config.as_ref().ok()) {
-+            Some(key) => key.lock().await,
-+            None => Ok(None),
++        let guard = if params.local_only {
++            Ok(None)
++        } else {
++            let config = self
++                .config_manager
++                .load_account_logout_config(&self.auth_manager, Some(target.clone()), &self.config)
++                .await;
++            match enterprise_logout_key(Some(&target), config.as_ref().ok()) {
++                Some(key) => key.lock().await,
++                None => Ok(None),
++            }
 +        };
 +        let _pause = if params.last_account {
 +            let pause = admission.pause().await?;
@@ -410,8 +439,9 @@
 +        } else {
 +            None
 +        };
-+        self.auth_manager
-+            .logout_saved_account(&target, params.last_account)
++        let revoked = self
++            .auth_manager
++            .logout_saved_account(&target, params.last_account, params.local_only)
 +            .await
 +            .map_err(|err| invalid_request(err.to_string()))?;
 +        let _ = clear_enterprise_authorization(guard);
@@ -423,21 +453,30 @@
 +            self.model_catalog.invalidate().await;
 +            *self.workspace_routing.lock().await = None;
 +        }
-+        Ok(LogoutAccountResponse {})
++        let outcome = match (params.local_only, revoked) {
++            (true, _) => AccountLogoutOutcome::LocalOnly,
++            (false, true) => AccountLogoutOutcome::SignedOut,
++            (false, false) => AccountLogoutOutcome::RevocationUnconfirmed,
++        };
++        Ok(AccountSessionsLogoutResponse { outcome })
 +    }
 +
 +    pub(crate) async fn remove_saved_account(
 +        &self,
-+        session_id: &str,
++        params: AccountSessionsLogoutParams,
++        threads: &crate::request_processors::ThreadRequestProcessor,
++        admission: &crate::turn_admission::TurnAdmission,
 +    ) -> Result<AccountSessionsResponse, JSONRPCErrorError> {
-+        if self.active_login.lock().await.is_some() {
-+            return Err(invalid_request(
-+                "Finish or cancel the current sign-in first",
-+            ));
-+        }
-+        self.auth_manager
-+            .remove_saved_account(session_id)
-+            .map_err(|e| invalid_request(e.to_string()))?;
++        self.logout_saved_account(
++            AccountSessionsLogoutParams {
++                last_account: false,
++                local_only: true,
++                ..params
++            },
++            threads,
++            admission,
++        )
++        .await?;
 +        self.list_account_sessions(AccountSessionsListParams {
 +            refresh_workspace_metadata: false,
 +        })
@@ -445,7 +484,7 @@
      }
 
      async fn authorize_cross_account_source(
-@@ -266,6 +407,32 @@
+@@ -266,6 +437,32 @@
                  "Finish or cancel the current login before switching workspaces",
              ));
          }
@@ -478,7 +517,7 @@
          self.auth_manager
              .validate_workspace_switch(&params.session_id, &params.account_id)
              .map_err(|error| invalid_request(error.to_string()))?;
-@@ -315,7 +482,7 @@
+@@ -315,7 +512,7 @@
              opts.forced_chatgpt_workspace_id = Some(vec![params.account_id]);
              let pause = admission.pause().await?;
              threads.unload_for_workspace_switch().await?;
@@ -487,7 +526,7 @@
              return Ok(AccountSessionsSwitchResponse::BrowserLogin { login_id, auth_url });
          }
          let _pause = admission.pause().await?;
-@@ -325,6 +492,14 @@
+@@ -325,6 +522,14 @@
              .switch_workspace(&params.session_id, &params.account_id)
              .await
              .map_err(|error| invalid_request(error.to_string()))?;
@@ -502,7 +541,7 @@
          let auth_changes = self.auth_manager.auth_change_state_receiver();
          let owner_generation = auth_changes.borrow().owner_generation;
          self.reload_workspace_config().await;
-@@ -440,25 +615,29 @@
+@@ -440,25 +645,29 @@
          &'a self,
          access_token: &'a str,
          workspace: &'a str,
@@ -545,7 +584,7 @@
              let client = BackendClient::new_without_redirects(
                  codex_cloud_config::account_check_base_url(&layers, /*fedramp*/ false),
                  self.config.http_client_factory(),
-@@ -484,7 +663,12 @@
+@@ -484,7 +693,12 @@
                              "Could not check the new account’s workspace permissions",
                          )
                      })?;
@@ -602,15 +641,17 @@
          Ok(LoginAccountResponse::Chatgpt { login_id, auth_url })
      }
 
-@@ -731,6 +740,7 @@
+@@ -731,7 +740,9 @@
          &self,
          opts: LoginServerOptions,
          pause: Option<crate::turn_admission::TurnAdmissionPause>,
 +        reauth: Option<workspace_switching::Reauthentication>,
      ) -> Result<(String, String), JSONRPCErrorError> {
++        let adding_account = opts.add_account_login.is_some();
          let server = run_login_server(opts)
              .map_err(|err| internal_error(format!("failed to start login server: {err}")))?;
-@@ -778,12 +788,15 @@
+         let login_id = Uuid::new_v4();
+@@ -778,12 +789,16 @@
              };
 
              processor
@@ -627,12 +668,13 @@
 +                        error: error_msg,
 +                        onboarding_entrypoint,
 +                    },
++                    adding_account,
 +                    reauth,
 +                )
                  .await;
 
              // Clear the active login if it matches this attempt. It may have been replaced or cancelled.
-@@ -811,6 +824,14 @@
+@@ -811,6 +826,15 @@
                  LoginSuccessPage::default(),
              )
              .await?;
@@ -644,10 +686,11 @@
 +        opts: LoginServerOptions,
 +        reauth: Option<workspace_switching::Reauthentication>,
 +    ) -> Result<LoginAccountResponse, JSONRPCErrorError> {
++        let adding_account = opts.add_account_login.is_some();
          let device_code = request_device_code(&opts)
              .await
              .map_err(Self::login_chatgpt_device_code_start_error)?;
-@@ -823,6 +844,7 @@
+@@ -823,6 +847,7 @@
                  drop(existing);
              }
              *guard = Some(ActiveLogin::DeviceCode {
@@ -655,7 +698,7 @@
                  cancel: cancel.clone(),
                  login_id,
              });
-@@ -847,12 +869,15 @@
+@@ -847,12 +872,16 @@
              };
 
              processor
@@ -672,19 +715,22 @@
 +                        error: error_msg,
 +                        onboarding_entrypoint: None,
 +                    },
++                    adding_account,
 +                    reauth,
 +                )
                  .await;
 
              let mut guard = active_login.lock().await;
-@@ -1041,9 +1066,39 @@
+@@ -1041,9 +1070,41 @@
      async fn send_chatgpt_login_completion_notifications(
          &self,
          mut payload_v2: AccountLoginCompletedNotification,
++        adding_account: bool,
 +        reauth: Option<workspace_switching::Reauthentication>,
      ) {
-+        if let Some(reauth) = reauth {
++        if adding_account {
 +            if payload_v2.success
++                && let Some(reauth) = reauth
 +                && let Err(error) = self.finish_reauthentication(reauth, payload_v2.login_id.as_deref()).await
 +            {
 +                payload_v2.success = false;
@@ -849,7 +895,7 @@
 +        params: v2::AccountSessionsLogoutParams,
 +        serialization: global("account-auth"),
 +        manual_payload_conversion: manual,
-+        response: v2::LogoutAccountResponse,
++        response: v2::AccountSessionsLogoutResponse,
 +    },
 +    #[experimental("accountSession/remove")]
 +    AccountSessionsRemove => "accountSession/remove" {
@@ -896,7 +942,7 @@
  #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
  #[serde(rename_all = "camelCase")]
  #[ts(export_to = "v2/")]
-@@ -239,8 +251,29 @@
+@@ -239,8 +251,48 @@
  #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
  #[serde(rename_all = "camelCase")]
  #[ts(export_to = "v2/")]
@@ -921,8 +967,27 @@
 +#[ts(export_to = "v2/")]
  pub struct AccountSessionsLogoutParams {
      pub session_id: String,
++    /// The selected workspace as shown at confirmation, including an absent selection.
++    pub account_id: Option<String>,
 +    #[serde(default)]
 +    pub last_account: bool,
++    pub local_only: bool,
++}
++
++#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
++#[serde(rename_all = "camelCase")]
++#[ts(export_to = "v2/")]
++pub enum AccountLogoutOutcome {
++    LocalOnly,
++    SignedOut,
++    RevocationUnconfirmed,
++}
++
++#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
++#[serde(rename_all = "camelCase")]
++#[ts(export_to = "v2/")]
++pub struct AccountSessionsLogoutResponse {
++    pub outcome: AccountLogoutOutcome,
  }
 
  #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
@@ -939,7 +1004,16 @@
 
 --- a/codex-rs/cli/src/main.rs
 +++ b/codex-rs/cli/src/main.rs
-@@ -764,6 +764,30 @@
+@@ -162,7 +162,7 @@
+     #[clap(hide = true)]
+     GitCredential(codex_cli::GitCredentialArgs),
+
+-    /// Remove stored authentication credentials.
++    /// Interactively select saved ChatGPT accounts to sign out.
+     Logout(LogoutCommand),
+
+     /// Manage external MCP servers for Codex.
+@@ -770,6 +770,30 @@
          ExitReason::Fatal(message) => {
              eprintln!("ERROR: {message}");
              true
@@ -1140,7 +1214,7 @@
              accepts_callback: Arc::new(AtomicBool::new(true)),
              source,
              storage,
-@@ -219,8 +316,131 @@
+@@ -219,8 +316,154 @@
          })
      }
 
@@ -1203,18 +1277,29 @@
 +        Ok(refreshed)
 +    }
 +
-+    pub async fn saved_auth_for_logout(&self, session_id: &str) -> io::Result<CodexAuth> {
++    pub async fn saved_auth_for_logout(
++        &self,
++        session_id: &str,
++        workspace: Option<&str>,
++    ) -> io::Result<CodexAuth> {
 +        self.ensure_logout_allowed()?;
 +        let (_, doc) = self.saved_document()?;
-+        self.auth_for_saved_credential(doc.login(session_id)?.auth.clone())
-+            .await
++        let target = doc.login(session_id)?;
++        let tokens = target.auth.tokens.as_ref().ok_or_else(missing_login)?;
++        if tokens.account_id.as_deref() != workspace {
++            return Err(io::Error::other("The selected workspace changed. Reopen /logout."));
++        }
++        self.auth_for_saved_credential(target.auth.clone()).await
 +    }
 +
++    /// Returns whether the authorization server confirmed token revocation.
++    /// A local deletion is already committed even if the revoke request fails.
 +    pub async fn logout_saved_account(
 +        &self,
 +        target: &CodexAuth,
 +        last_account: bool,
-+    ) -> io::Result<()> {
++        local_only: bool,
++    ) -> io::Result<bool> {
 +        let removed = {
 +            let _refresh = self
 +                .refresh_lock
@@ -1222,37 +1307,49 @@
 +                .await
 +                .map_err(io::Error::other)?;
 +            let (storage, cached) = self.selected_login()?;
-+            let source = cached.managed_session_id().ok_or_else(missing_login)?;
 +            let expected = target.get_current_token_data().ok_or_else(missing_login)?;
 +            let session = expected.managed_session_id().ok_or_else(missing_login)?;
 +            let mut removed = None;
 +            storage.edit_sessions(&mut |document| {
 +                let doc = document.as_ref().ok_or_else(missing_login)?;
-+                doc.check_source(source)?;
-+                let tokens = doc
-+                    .login(session)?
-+                    .auth
-+                    .tokens
-+                    .as_ref()
-+                    .ok_or_else(missing_login)?;
-+                if !same_account_grant(&expected, tokens) {
++                let current = doc.active.auth.tokens.as_ref().ok_or_else(missing_login)?;
++                if !same_account_grant(&cached, current) {
++                    return Err(io::Error::other("The active account changed. Reopen /logout."));
++                }
++                let selected = AuthDocument::take_for_logout(document, session, last_account)?;
++                let tokens = selected.tokens.as_ref().ok_or_else(missing_login)?;
++                if !same_account_grant(&expected, tokens)
++                    || (expected.login_owner_id.is_none()
++                        && expected.refresh_token != tokens.refresh_token)
++                    || document.as_ref().is_some_and(|doc| {
++                        doc.logins().any(|login| login.id() == Some(session))
++                    })
++                {
 +                    return Err(io::Error::other("The selected login changed"));
 +                }
-+                removed = Some(AuthDocument::take_for_logout(
-+                    document,
-+                    session,
-+                    last_account,
-+                )?);
++                // A copied grant must not sign a remaining login out of the server.
++                let shared = document.as_ref().is_some_and(|doc| {
++                    doc.logins().any(|login| {
++                        crate::auth::revoke::same_logout_grant(&selected, &login.auth)
++                    })
++                });
++                if !local_only && !shared {
++                    removed = Some(selected);
++                }
 +                Ok(())
 +            })?;
-+            removed.ok_or_else(missing_login)?
++            removed
 +        };
 +        if last_account {
 +            self.invalidate_pending_auth_reads();
 +            self.reload().await;
 +        }
-+        revoke_removed_grants(&[removed], &self.auth_route_config).await;
-+        Ok(())
++        let Some(removed) = removed else {
++            return Ok(false);
++        };
++        Ok(revoke_auth_tokens(Some(&removed), &self.auth_route_config)
++            .await
++            .unwrap_or(false))
 +    }
 +
 +    /// Forget a parked login locally. An active login must be switched away from first.
@@ -1273,7 +1370,7 @@
          &self,
          storage: &CommittedStorage,
          original: &AuthDotJson,
-@@ -241,7 +461,10 @@
+@@ -241,7 +484,10 @@
          self.auth_for_saved_credential(updated).await
      }
 
@@ -1325,7 +1422,7 @@
  }
 
  impl std::fmt::Debug for WorkspaceSwitch {
-@@ -150,6 +167,213 @@
+@@ -150,6 +167,227 @@
              ));
          }
          Ok(())
@@ -1403,17 +1500,39 @@
 +        )
 +    }
 +
++    /// Only reauthenticating the active login changes the running session.
 +    pub async fn commit_reauthentication(
 +        &self,
 +        login: &AddAccountLogin,
-+    ) -> io::Result<WorkspaceSwitch> {
-+        let (auth, workspaces) = login
-+            .target
-+            .as_ref()
-+            .and_then(|target| target.pending.get())
-+            .ok_or_else(missing_login)?;
++    ) -> io::Result<Option<WorkspaceSwitch>> {
++        let pending = login.target.as_ref().ok_or_else(missing_login)?;
++        let (auth, workspaces) = pending.pending.get().ok_or_else(missing_login)?;
 +        let target = self.auth_for_saved_credential(auth.clone()).await?;
 +        let _guard = self.refresh_lock.acquire().await.map_err(io::Error::other)?;
++        if !pending.active {
++            validate_auth_restrictions(
++                Some(&self.allowed_login_methods()),
++                self.effective_chatgpt_workspaces().as_deref(),
++                &target,
++            )
++            .map_err(|message| io::Error::new(io::ErrorKind::PermissionDenied, message))?;
++            login.storage.edit_sessions(&mut |document| {
++                let doc = document.as_mut().ok_or_else(missing_login)?;
++                login.source.check(doc)?;
++                let other = doc
++                    .other_sessions
++                    .iter_mut()
++                    .find(|saved| saved.auth.tokens.as_ref() == Some(&pending.expected))
++                    .ok_or_else(missing_login)?;
++                other.auth = auth.clone();
++                other.session = Some(SavedSessionMetadata {
++                    last_used_at: Utc::now(),
++                    workspaces: workspaces.clone(),
++                });
++                Ok(())
++            })?;
++            return Ok(None);
++        }
 +        self.commit_saved_account(
 +            login.storage.clone(),
 +            &login.source_auth().get_current_auth_json().ok_or_else(missing_login)?,
@@ -1421,6 +1540,7 @@
 +            Some(workspaces.clone()),
 +            AccountChange::Reauthenticate(login),
 +        )
++        .map(Some)
 +    }
 +
 +    /// Exchange positions in the latest document, without restoring a stale grant on rollback.
@@ -1480,15 +1600,6 @@
 +            match change {
 +                AccountChange::Reauthenticate(login) => {
 +                    login.source.check(doc)?;
-+                    let target = login.target.as_ref().ok_or_else(missing_login)?;
-+                    if !target.active {
-+                        let other = doc
-+                            .other_sessions
-+                            .iter_mut()
-+                            .find(|login| login.auth.tokens.as_ref() == Some(&target.expected))
-+                            .ok_or_else(missing_login)?;
-+                        std::mem::swap(&mut doc.active, other);
-+                    }
 +                    replaced = Some(doc.active.clone());
 +                    doc.active.auth = selected.clone();
 +                }
@@ -1539,7 +1650,7 @@
      }
 
      /// Exchanges the current session into another workspace without exporting credentials.
-@@ -196,6 +420,7 @@
+@@ -196,6 +434,7 @@
                  storage: auth.storage().clone(),
                  previous: snapshot.clone(),
                  selected: snapshot,
@@ -1547,7 +1658,7 @@
              });
          }
          let access_token = self
-@@ -228,6 +453,7 @@
+@@ -228,6 +467,7 @@
              storage: auth.storage().clone(),
              previous: snapshot,
              selected: updated,
@@ -1555,7 +1666,7 @@
          })
      }
 
-@@ -238,24 +464,64 @@
+@@ -238,24 +478,64 @@
              .acquire()
              .await
              .map_err(io::Error::other)?;
@@ -1686,7 +1797,7 @@
      credentials.tokens.as_mut().unwrap().login_owner_id = Some("new-oauth-owner".into());
      storage.save(&credentials)?;
      let error = pending.save(credentials.clone(), vec![]).unwrap_err();
-@@ -508,3 +513,105 @@
+@@ -508,3 +513,113 @@
      assert!(persisted.other_sessions.is_empty());
      Ok(())
  }
@@ -1776,20 +1887,28 @@
 +    assert!(pending.save(secondary.clone(), vec![]).is_err());
 +    assert!(manager.commit_reauthentication(&pending).await.is_err());
 +
-+    for (id, original) in [("login-2", &secondary), ("login-1", &primary)] {
-+        let login = manager.add_account_login(Arc::new(NoMemberships), Some(id)).await?;
-+        let mut replacement = original.clone();
-+        replacement.tokens.as_mut().unwrap().login_owner_id = Some("new-grant".into());
-+        login.save(replacement, vec![])?;
-+        assert_eq!(manager.saved_accounts()?[0].id, "login-1");
-+        let switched = manager.commit_reauthentication(&login).await?;
-+        assert_eq!(switched.accounts.len(), 2);
-+        assert_eq!(switched.accounts[0].id, "new-grant");
-+        manager.rollback_workspace_switch(switched).await?;
-+        let (_, doc) = manager.saved_document()?;
-+        assert_eq!(doc.active.auth, primary);
-+        assert_eq!(doc.other_sessions[0].auth, secondary);
-+    }
++    let active = manager.add_account_login(Arc::new(NoMemberships), Some("login-1")).await?;
++    let mut replacement = primary.clone();
++    replacement.tokens.as_mut().unwrap().login_owner_id = Some("new-active".into());
++    active.save(replacement, vec![])?;
++    let switched = manager.commit_reauthentication(&active).await?.unwrap();
++    assert_eq!(switched.accounts[0].id, "new-active");
++    manager.rollback_workspace_switch(switched).await?;
++    let (_, doc) = manager.saved_document()?;
++    assert_eq!(doc.active.auth, primary);
++    assert_eq!(doc.other_sessions[0].auth, secondary);
++
++    let old = manager.saved_auth_for_logout("login-2", Some("personal")).await?;
++    let inactive = manager.add_account_login(Arc::new(NoMemberships), Some("login-2")).await?;
++    let mut replacement = secondary;
++    replacement.tokens.as_mut().unwrap().login_owner_id = Some("new-inactive".into());
++    inactive.save(replacement.clone(), vec![])?;
++    assert!(manager.commit_reauthentication(&inactive).await?.is_none());
++    assert!(manager.logout_saved_account(&old, false, true).await.is_err());
++    assert_eq!(manager.auth_cached().unwrap().get_current_auth_json(), Some(primary.clone()));
++    let (_, doc) = manager.saved_document()?;
++    assert_eq!(doc.active.auth, primary);
++    assert_eq!(doc.other_sessions[0].auth, replacement);
 +    Ok(())
 +}
 --- a/codex-rs/login/src/auth/manager.rs
@@ -2029,20 +2148,19 @@
      };
 --- /dev/null
 +++ b/codex-rs/tui/src/app/account_menu/picker.rs
-@@ -0,0 +1,733 @@
+@@ -0,0 +1,1396 @@
 +//! A session picker for local logins. The account index is stable for this page's lifetime.
 +//! Only the visible order changes during filtering, sorting and background quota reads.
 +
 +use super::AccountAction;
 +use super::AccountSession;
-+use super::AfterLogout;
-+use super::App;
 +use super::AppServerSession;
 +use super::ClientRequest;
 +use super::Result;
 +use super::Tui;
 +use crate::chatwidget::limit_label_for_window;
 +use crate::line_truncation::middle_label;
++use crate::provider_guard::text;
 +use crate::resume_picker::AltScreenGuard;
 +use crate::style::secondary_text_style;
 +use crate::style::selection_style;
@@ -2052,6 +2170,7 @@
 +use chrono::Local;
 +use codex_app_server_client::AppServerRequestHandle;
 +use codex_app_server_client::TypedRequestError;
++use codex_app_server_protocol::AccountLogoutOutcome;
 +use codex_app_server_protocol::AccountSessionUsageParams;
 +use codex_app_server_protocol::AccountSessionUsageResponse;
 +use codex_app_server_protocol::RateLimitSnapshot;
@@ -2061,15 +2180,16 @@
 +use crossterm::event::KeyEventKind;
 +use crossterm::event::KeyModifiers;
 +use crossterm::event::MouseEventKind;
-+use futures::stream::FuturesUnordered;
 +use ratatui::layout::Rect;
 +use ratatui::style::Color;
 +use ratatui::style::Stylize;
 +use ratatui::text::Line;
 +use ratatui::text::Span;
 +use std::cmp::Reverse;
++use std::collections::BTreeSet;
 +use std::collections::VecDeque;
 +use std::time::Duration;
++use tokio::task::JoinSet;
 +use tokio_stream::StreamExt;
 +
 +struct Row {
@@ -2077,17 +2197,25 @@
 +    label: String,
 +    usage: Option<AccountSessionUsageResponse>,
 +    loading: bool,
++    removed: bool,
 +}
 +
 +impl Row {
 +    fn remaining(&self) -> Option<i32> {
-+        let main = self.usage.as_ref()?.limits.iter().find(|limit| {
-+            matches!(limit.limit_id.as_deref(), None | Some("codex"))
-+        })?;
-+        let cap = main.individual_limit.as_ref()
++        let main = self
++            .usage
++            .as_ref()?
++            .limits
++            .iter()
++            .find(|limit| matches!(limit.limit_id.as_deref(), None | Some("codex")))?;
++        let cap = main
++            .individual_limit
++            .as_ref()
 +            .filter(|cap| cap.limit != "unlimited")
 +            .map(|cap| cap.remaining_percent);
-+        main.primary.iter().chain(&main.secondary)
++        main.primary
++            .iter()
++            .chain(&main.secondary)
 +            .map(|window| 100 - window.used_percent.clamp(0, 100))
 +            .chain(cap)
 +            .min()
@@ -2101,7 +2229,39 @@
 +    Remaining,
 +}
 +
-+struct Picker {
++struct Confirmation {
++    targets: Vec<usize>,
++    local: bool,
++    second: bool,
++    allow: bool,
++    offset: usize,
++}
++
++impl Confirmation {
++    fn new(targets: Vec<usize>, local: bool) -> Self {
++        Self {
++            targets,
++            local,
++            second: false,
++            allow: false,
++            offset: 0,
++        }
++    }
++}
++
++pub(crate) struct Picker {
++    pub(super) logout: bool,
++    pub(super) visible: bool,
++    busy: bool,
++    marked: BTreeSet<usize>,
++    replacing: Option<usize>,
++    confirm: Option<Confirmation>,
++    results: Vec<String>,
++    finish: Option<AccountAction>,
++    offset: usize,
++    notice: Option<&'static str>,
++    pending: VecDeque<usize>,
++    jobs: JoinSet<(usize, AccountSessionUsageResponse)>,
 +    rows: Vec<Row>,
 +    order: Vec<usize>,
 +    selected: usize,
@@ -2111,19 +2271,32 @@
 +    // While showing an expired login's choices, navigation stays on that login.
 +    sign_out: Option<bool>,
 +    recovery: bool,
-+    confirm_sign_out: bool,
 +    scroll: usize,
 +    within: usize,
 +    overflow: usize,
 +}
 +
 +impl Picker {
-+    fn new(sessions: Vec<AccountSession>) -> Self {
-+        let rows = sessions.into_iter().enumerate().map(|(index, account)| {
-+            let label = account.email.as_ref().or(account.display_name.as_ref())
-+                .cloned().unwrap_or_else(|| format!("Account {}", index + 1));
-+            Row { account, label, usage: None, loading: true }
-+        }).collect();
++    pub(super) fn new(sessions: Vec<AccountSession>) -> Self {
++        let rows = sessions
++            .into_iter()
++            .enumerate()
++            .map(|(index, account)| {
++                let label = account
++                    .email
++                    .as_ref()
++                    .or(account.display_name.as_ref())
++                    .cloned()
++                    .unwrap_or_else(|| format!("Account {}", index + 1));
++                Row {
++                    account,
++                    label,
++                    usage: None,
++                    loading: true,
++                    removed: false,
++                }
++            })
++            .collect();
 +        let mut page = Self {
 +            rows,
 +            order: Vec::new(),
@@ -2133,16 +2306,29 @@
 +            searching: false,
 +            sign_out: None,
 +            recovery: false,
-+            confirm_sign_out: false,
++            logout: false,
++            visible: false,
++            busy: false,
++            marked: BTreeSet::new(),
++            replacing: None,
++            confirm: None,
++            results: Vec::new(),
++            finish: None,
++            offset: 0,
++            notice: None,
++            pending: VecDeque::new(),
++            jobs: JoinSet::new(),
 +            scroll: 0,
 +            within: 0,
 +            overflow: 0,
 +        };
 +        page.reorder();
++        page.pending.extend(page.order.iter().copied());
 +        page
 +    }
 +
-+    fn start_recovery(&mut self) {
++    pub(super) fn start_recovery(&mut self) {
++        self.pending.clear();
 +        self.recovery = true;
 +        for (index, row) in self.rows.iter_mut().enumerate() {
 +            row.loading = false;
@@ -2156,12 +2342,17 @@
 +        let query = self.query.to_lowercase();
 +        let rows = &self.rows;
 +        self.order = (0..rows.len())
++            .filter(|&i| !rows[i].removed && self.replacing != Some(i))
 +            .filter(|&i| rows[i].label.to_lowercase().contains(&query))
 +            .collect();
-+        self.order.sort_by_cached_key(|&i| rows[i].label.to_lowercase());
++        self.marked.retain(|i| self.order.contains(i));
++        self.order
++            .sort_by_cached_key(|&i| rows[i].label.to_lowercase());
 +        match self.sort {
 +            Sort::Name => {}
-+            Sort::Recent => self.order.sort_by_key(|&i| Reverse(rows[i].account.last_used_at)),
++            Sort::Recent => self
++                .order
++                .sort_by_key(|&i| Reverse(rows[i].account.last_used_at)),
 +            Sort::Remaining => self.order.sort_by_key(|&i| Reverse(rows[i].remaining())),
 +        }
 +        if !self.order.contains(&self.selected) {
@@ -2171,7 +2362,7 @@
 +    }
 +
 +    fn navigate(&mut self, down: bool, step: usize) {
-+        if self.confirm_sign_out {
++        if self.confirm.is_some() {
 +            return;
 +        }
 +        if let Some(choice) = &mut self.sign_out {
@@ -2182,7 +2373,11 @@
 +            return;
 +        };
 +        if step == 1 && ((down && self.within < self.overflow) || (!down && self.within > 0)) {
-+            self.within = if down { self.within + 1 } else { self.within - 1 };
++            self.within = if down {
++                self.within + 1
++            } else {
++                self.within - 1
++            };
 +            return;
 +        }
 +        let next = if down {
@@ -2195,22 +2390,106 @@
 +        self.overflow = 0;
 +    }
 +
++    pub(super) fn set_busy(&mut self, busy: bool) {
++        if self.busy == busy {
++            return;
++        }
++        self.busy = busy;
++        self.notice = (!busy).then_some(text("Ready to switch"));
++        if busy {
++            if self.replacing.is_some()
++                || self
++                    .confirm
++                    .as_ref()
++                    .is_some_and(|c| c.targets.iter().any(|&i| self.rows[i].account.is_active))
++            {
++                self.cancel();
++            }
++        }
++    }
++
++    pub(super) fn suspend(&mut self) {
++        self.visible = false;
++        if let Some(c) = &mut self.confirm {
++            c.allow = false;
++            c.second = false;
++        }
++    }
++
++    fn cancel(&mut self) {
++        self.confirm = None;
++        self.sign_out = None;
++        if let Some(i) = self.replacing.take() {
++            self.selected = i;
++            self.query.clear();
++            self.searching = false;
++            self.reorder();
++        }
++    }
++
++    fn begin(&mut self, local: bool) {
++        let mut targets = self
++            .order
++            .iter()
++            .copied()
++            .filter(|i| self.marked.contains(i))
++            .collect::<Vec<_>>();
++        if targets.is_empty() {
++            let Some(row) = self.rows.get(self.selected) else {
++                return;
++            };
++            if row.account.is_active {
++                if local || self.busy {
++                    return;
++                }
++                if self.rows.iter().filter(|r| !r.removed).count() > 1 {
++                    self.replacing = Some(self.selected);
++                    self.sign_out = None;
++                    self.searching = false;
++                    self.query.clear();
++                    self.reorder();
++                    return;
++                }
++            }
++            targets.push(self.selected);
++        }
++        self.sign_out = None;
++        self.confirm = Some(Confirmation::new(targets, local));
++    }
++
++    fn disabled(&self, row: &Row) -> bool {
++        if self.replacing.is_some() {
++            return row.loading
++                || row.account.selected_workspace_account_id.is_none()
++                || row.usage.as_ref().is_some_and(|u| u.login_expired);
++        }
++        if !self.busy {
++            return false;
++        }
++        row.account.is_active
++            || !(self.logout || row.usage.as_ref().is_some_and(|u| u.login_expired))
++    }
++
 +    fn choose(&mut self) -> Option<AccountAction> {
++        if self.logout && !self.marked.is_empty() {
++            self.begin(false);
++            return None;
++        }
 +        let row = self.rows.get(self.selected)?;
++        if self.disabled(row) {
++            return None;
++        }
++        if let Some(i) = self.replacing {
++            self.confirm = Some(Confirmation::new(vec![i], false));
++            return None;
++        }
 +        let session = row.account.session_id.clone();
-+        if let Some(sign_out) = self.sign_out {
-+            if !sign_out {
-+                return Some(AccountAction::Reauthenticate(session));
-+            }
-+            let label = row.label.clone();
-+            if row.account.is_active && self.rows.len() > 1 {
-+                return Some(AccountAction::PickReplacement { session, label });
-+            }
-+            return Some(AccountAction::ConfirmLogout {
-+                session,
-+                label,
-+                after: if row.account.is_active { AfterLogout::Close } else { AfterLogout::Stay },
-+            });
++        if self.logout || self.sign_out == Some(true) {
++            self.begin(false);
++            return None;
++        }
++        if self.sign_out == Some(false) {
++            return Some(AccountAction::Reauthenticate(session));
 +        }
 +        if row.loading {
 +            return None;
@@ -2234,30 +2513,58 @@
 +
 +    fn key(&mut self, key: KeyEvent, pending: &mut VecDeque<usize>) -> Option<AccountAction> {
 +        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-+        if ctrl && key.code == KeyCode::Char('c') {
-+            return Some(AccountAction::Close);
-+        }
-+        if self.confirm_sign_out {
-+            self.confirm_sign_out = false;
-+            if key.code == KeyCode::Char('y') && key.kind == KeyEventKind::Press && !ctrl {
-+                let row = &self.rows[self.selected];
-+                return Some(AccountAction::Logout {
-+                    session: row.account.session_id.clone(),
-+                    after: if row.account.is_active { AfterLogout::Close } else { AfterLogout::Stay },
-+                });
++        if !self.results.is_empty() {
++            match key.code {
++                KeyCode::Up => self.offset = self.offset.saturating_sub(1),
++                KeyCode::Down => self.offset += 1,
++                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('c')
++                    if key.kind == KeyEventKind::Press =>
++                {
++                    self.results.clear();
++                    self.offset = 0;
++                    return self.finish.take();
++                }
++                _ => {}
 +            }
 +            return None;
 +        }
++        if ctrl && key.code == KeyCode::Char('c') {
++            return Some(AccountAction::Close);
++        }
++        if let Some(c) = &mut self.confirm {
++            if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
++                return None;
++            }
++            match key.code {
++                KeyCode::Esc => self.cancel(),
++                KeyCode::Up => c.offset = c.offset.saturating_sub(1),
++                KeyCode::Down => c.offset += 1,
++                KeyCode::Left => c.allow = false,
++                KeyCode::Right => c.allow = true,
++                KeyCode::Enter if !c.allow => self.cancel(),
++                KeyCode::Enter if c.second => return Some(AccountAction::Apply),
++                KeyCode::Enter => {
++                    c.second = true;
++                    c.allow = false;
++                    c.offset = 0;
++                }
++                _ => {}
++            }
++            return None;
++        }
++        self.notice = None;
 +        match key.code {
 +            KeyCode::Esc if self.sign_out.is_some() => self.sign_out = None,
-+            KeyCode::Esc if self.searching => {
++            KeyCode::Esc if self.searching || !self.query.is_empty() => {
 +                self.searching = false;
 +                self.query.clear();
 +                self.reorder();
 +            }
++            KeyCode::Esc if self.replacing.is_some() => self.cancel(),
 +            KeyCode::Esc => return Some(AccountAction::Close),
 +            KeyCode::Up => self.navigate(false, 1),
 +            KeyCode::Down => self.navigate(true, 1),
++            KeyCode::Enter if self.searching => self.searching = false,
 +            KeyCode::Enter if key.kind == KeyEventKind::Press => return self.choose(),
 +            _ if self.sign_out.is_some() => {}
 +            KeyCode::Home => self.navigate(false, usize::MAX),
@@ -2281,7 +2588,37 @@
 +                self.reorder();
 +            }
 +            KeyCode::Char('/') => self.searching = true,
-+            KeyCode::Char('a' | 'A') if !ctrl => return Some(AccountAction::Add),
++            KeyCode::Char('a' | 'A')
++                if ctrl
++                    && self.logout
++                    && self.replacing.is_none()
++                    && key.kind == KeyEventKind::Press =>
++            {
++                self.searching = false;
++                let eligible = self
++                    .order
++                    .iter()
++                    .copied()
++                    .filter(|&i| !self.rows[i].account.is_active)
++                    .collect::<BTreeSet<_>>();
++                if self.marked == eligible {
++                    self.marked.clear();
++                    return None;
++                }
++                self.marked = eligible;
++            }
++            KeyCode::Char(' ')
++                if self.logout && self.replacing.is_none() && key.kind == KeyEventKind::Press =>
++            {
++                if !self.rows.get(self.selected)?.account.is_active
++                    && !self.marked.remove(&self.selected)
++                {
++                    self.marked.insert(self.selected);
++                }
++            }
++            KeyCode::Char('a' | 'A') if !ctrl && !self.logout && self.replacing.is_none() => {
++                return Some(AccountAction::Add);
++            }
 +            KeyCode::Char('r' | 'R') if !ctrl => {
 +                if let Some(row) = self.rows.get_mut(self.selected)
 +                    && !row.loading
@@ -2291,18 +2628,13 @@
 +                    pending.push_front(self.selected);
 +                }
 +            }
-+            KeyCode::Char('d' | 'D') if !ctrl => {
-+                let row = self.rows.get(self.selected)?;
-+                if self.recovery {
-+                    self.confirm_sign_out = !row.account.is_active || self.rows.len() == 1;
-+                    return None;
-+                }
-+                if !row.account.is_active {
-+                    return Some(AccountAction::ConfirmRemoval {
-+                        session: row.account.session_id.clone(),
-+                        label: row.label.clone(),
-+                    });
-+                }
++            KeyCode::Char('d' | 'D')
++                if !ctrl
++                    && !self.logout
++                    && self.replacing.is_none()
++                    && key.kind == KeyEventKind::Press =>
++            {
++                self.begin(!self.recovery);
 +            }
 +            _ => {}
 +        }
@@ -2315,7 +2647,9 @@
 +    handle: AppServerRequestHandle,
 +    request: ClientRequest,
 +) -> (usize, AccountSessionUsageResponse) {
-+    let usage = handle.request_typed::<AccountSessionUsageResponse>(request).await
++    let usage = handle
++        .request_typed::<AccountSessionUsageResponse>(request)
++        .await
 +        .unwrap_or_else(|error| AccountSessionUsageResponse {
 +            plan_type: None,
 +            limits: Vec::new(),
@@ -2329,80 +2663,258 @@
 +    (index, usage)
 +}
 +
-+impl App {
-+    pub(super) async fn pick_account(
-+        mut app: Option<&mut Self>,
++impl Picker {
++    pub(super) async fn run(
++        &mut self,
 +        tui: &mut Tui,
 +        server: &mut AppServerSession,
-+        sessions: Vec<AccountSession>,
++        config: &crate::legacy_core::config::Config,
 +    ) -> Result<Option<AccountAction>> {
 +        let alt = AltScreenGuard::enter(tui);
 +        let mut events = alt.tui.event_stream();
-+        let mut page = Picker::new(sessions);
-+        let mut pending = VecDeque::new();
-+        if app.is_none() {
-+            page.start_recovery();
-+        } else {
-+            pending.extend(page.order.iter().copied());
-+        }
-+        let mut jobs = FuturesUnordered::new();
-+        let mut clock = tokio::time::interval(Duration::from_secs(30));
-+        let mut size = alt.tui.terminal.size()?;
++        let mut event = TuiEvent::Draw;
 +        loop {
-+            while jobs.len() < 4 {
-+                let Some(index) = pending.pop_front() else { break };
-+                let row = &mut page.rows[index];
-+                let Some(account_id) = row.account.selected_workspace_account_id.clone() else {
-+                    row.loading = false;
-+                    continue;
-+                };
-+                let request = ClientRequest::AccountSessionUsage {
-+                    request_id: server.next_request_id(),
-+                    params: AccountSessionUsageParams {
-+                        session_id: row.account.session_id.clone(),
-+                        account_id,
-+                    },
-+                };
-+                jobs.push(Box::pin(read_usage(index, server.request_handle(), request)));
++            if let Some(action) = self.step(alt.tui, server, config, event).await? {
++                return Ok(Some(action));
 +            }
-+            alt.tui.draw(size.height, |frame| page.render(frame))?;
-+            tokio::select! {
-+                event = events.next() => {
-+                    let Some(event) = event else { break };
-+                    size = alt.tui.screen_size_for_event(&event)?;
-+                    match event {
-+                        TuiEvent::Key(key) if key.kind != KeyEventKind::Release => {
-+                            if let Some(action) = page.key(key, &mut pending) {
-+                                return Ok(Some(action));
-+                            }
-+                        }
-+                        TuiEvent::Paste(text) if page.searching && page.sign_out.is_none() && !page.confirm_sign_out => {
-+                            page.query.extend(text.chars().filter(|c| !c.is_control()));
-+                            page.reorder();
-+                        }
-+                        TuiEvent::Mouse(mouse) => match mouse.kind {
-+                            MouseEventKind::ScrollUp => page.navigate(false, 1),
-+                            MouseEventKind::ScrollDown => page.navigate(true, 1),
-+                            _ => {}
++            let Some(next) = events.next().await else {
++                return Ok(None);
++            };
++            event = next;
++        }
++    }
++
++    pub(super) async fn step(
++        &mut self,
++        tui: &mut Tui,
++        server: &mut AppServerSession,
++        config: &crate::legacy_core::config::Config,
++        event: TuiEvent,
++    ) -> Result<Option<AccountAction>> {
++        let size = tui.screen_size_for_event(&event)?;
++        while let Some(job) = self.jobs.try_join_next() {
++            let (index, usage) = job?;
++            self.rows[index].usage = Some(usage);
++            self.rows[index].loading = false;
++            self.reorder();
++        }
++        let width = usize::from(size.width) - 2 * usize::from(size.width >= 24);
++        let compact = size.height < 4
++            || width
++                < display_width(text("‹ Cancel ›   → Confirm"))
++                    .max(display_width(text("← Cancel   ‹ Confirm ›")));
++        let mut pending = std::mem::take(&mut self.pending);
++        match event {
++            TuiEvent::Key(key) if key.kind != KeyEventKind::Release => {
++                if compact && self.confirm.is_some() && key.code != KeyCode::Esc {
++                    return Ok(None);
++                }
++                match self.key(key, &mut pending) {
++                    Some(AccountAction::Apply) => self.apply(server, config).await?,
++                    Some(action) => return Ok(Some(action)),
++                    None => {}
++                }
++            }
++            TuiEvent::Paste(value)
++                if self.searching
++                    && self.sign_out.is_none()
++                    && self.confirm.is_none()
++                    && self.results.is_empty() =>
++            {
++                self.query.extend(value.chars().filter(|c| !c.is_control()));
++                self.reorder();
++            }
++            TuiEvent::Mouse(mouse) if self.results.is_empty() => match mouse.kind {
++                MouseEventKind::ScrollUp => self.navigate(false, 1),
++                MouseEventKind::ScrollDown => self.navigate(true, 1),
++                _ => {}
++            },
++            _ => {}
++        }
++        if self.finish.is_some() {
++            pending.clear();
++        }
++        if !pending.is_empty()
++            && self.jobs.len() < 4
++            && let Some(message) = crate::provider_guard::route(config).await.blocked()
++        {
++            color_eyre::eyre::bail!("{message}");
++        }
++        while self.jobs.len() < 4 {
++            let Some(index) = pending.pop_front() else {
++                break;
++            };
++            let row = &mut self.rows[index];
++            if row.removed {
++                continue;
++            }
++            let Some(account_id) = row.account.selected_workspace_account_id.clone() else {
++                row.loading = false;
++                continue;
++            };
++            let request = ClientRequest::AccountSessionUsage {
++                request_id: server.next_request_id(),
++                params: AccountSessionUsageParams {
++                    session_id: row.account.session_id.clone(),
++                    account_id,
++                },
++            };
++            self.jobs
++                .spawn(read_usage(index, server.request_handle(), request));
++        }
++        self.pending = pending;
++        tui.draw(size.height, |frame| self.render(frame))?;
++        let delay = match self.jobs.is_empty() {
++            true => Duration::from_secs(30),
++            false => Duration::from_millis(150),
++        };
++        tui.frame_requester().schedule_frame_in(delay);
++        Ok(None)
++    }
++
++    fn unchanged(&self, sessions: &[AccountSession]) -> bool {
++        sessions.len() == self.rows.iter().filter(|r| !r.removed).count()
++            && sessions.iter().all(|s| {
++                self.rows.iter().any(|r| {
++                    !r.removed
++                        && r.account.session_id == s.session_id
++                        && r.account.user_id == s.user_id
++                        && r.account.email == s.email
++                        && r.account.is_active == s.is_active
++                        && r.account.selected_workspace_account_id
++                            == s.selected_workspace_account_id
++                })
++            })
++    }
++
++    async fn apply(
++        &mut self,
++        server: &mut AppServerSession,
++        config: &crate::legacy_core::config::Config,
++    ) -> Result<()> {
++        let Some(c) = self.confirm.take() else {
++            return Ok(());
++        };
++        let position = self
++            .order
++            .iter()
++            .position(|&i| i == self.selected)
++            .unwrap_or_default();
++        self.marked.clear();
++        for i in c.targets {
++            if let Some(message) = crate::provider_guard::route(config).await.blocked() {
++                self.results.push(message.into());
++                self.finish = Some(AccountAction::Close);
++                break;
++            }
++            let Ok(list) = super::list_accounts(server).await else {
++                self.results
++                    .push(text("Cannot verify logins. Reopen the list.").into());
++                self.finish = Some(AccountAction::Close);
++                break;
++            };
++            if !self.unchanged(&list.sessions) {
++                self.results
++                    .push(text("Accounts changed. Reopen the list.").into());
++                self.finish = Some(AccountAction::Close);
++                break;
++            }
++            let row = &self.rows[i];
++            if row.account.is_active && self.busy {
++                self.results.push(text("Active account locked").into());
++                break;
++            }
++            let last_account = row.account.is_active && self.replacing.is_none();
++            if self.replacing.is_some() {
++                let next = &self.rows[self.selected];
++                let Some(workspace) = next
++                    .account
++                    .selected_workspace_account_id
++                    .clone()
++                    .filter(|_| !self.disabled(next))
++                else {
++                    self.results
++                        .push(text("Choose an available account").into());
++                    break;
++                };
++                if super::switch_account(server, next.account.session_id.clone(), workspace)
++                    .await
++                    .is_err()
++                {
++                    self.results
++                        .push(text("Switch not confirmed. Check accounts after restart.").into());
++                    self.finish = Some(AccountAction::Close);
++                    break;
++                }
++                self.finish = Some(AccountAction::Restart);
++                if let Some(message) = crate::provider_guard::route(config).await.blocked() {
++                    self.results.push(message.into());
++                    break;
++                }
++            }
++            let result = server
++                .request_handle()
++                .request_typed::<super::AccountSessionsLogoutResponse>(
++                    ClientRequest::AccountSessionsLogout {
++                        request_id: server.next_request_id(),
++                        params: super::AccountSessionsLogoutParams {
++                            session_id: row.account.session_id.clone(),
++                            account_id: row.account.selected_workspace_account_id.clone(),
++                            last_account,
++                            local_only: c.local,
 +                        },
-+                        _ => {}
++                    },
++                )
++                .await;
++            let label = row.label.clone();
++            let status = match result {
++                Ok(response) => {
++                    self.rows[i].removed = true;
++                    if last_account {
++                        self.finish = Some(AccountAction::SignedOut);
++                    }
++                    match response.outcome {
++                        AccountLogoutOutcome::LocalOnly => text("Removed locally"),
++                        AccountLogoutOutcome::SignedOut => text("Signed out"),
++                        AccountLogoutOutcome::RevocationUnconfirmed => {
++                            text("Removed locally. Server revocation unconfirmed.")
++                        }
 +                    }
 +                }
-+                Some((index, usage)) = jobs.next(), if !jobs.is_empty() => {
-+                    page.rows[index].usage = Some(usage);
-+                    page.rows[index].loading = false;
-+                    page.reorder();
-+                }
-+                event = server.next_event(), if app.is_some() => {
-+                    let Some(event) = event else { break };
-+                    if let Some(app) = app.as_deref_mut() {
-+                        app.handle_backend_event(server, event).await;
++                Err(_) => match super::list_accounts(server).await {
++                    Ok(list) if self.unchanged(&list.sessions) => {
++                        if self.logout && !self.rows[i].account.is_active {
++                            self.marked.insert(i);
++                        }
++                        text("Failed. Login still saved.")
 +                    }
-+                }
-+                _ = clock.tick() => {}
++                    _ => {
++                        if self.finish.is_none() {
++                            self.finish = Some(AccountAction::Close);
++                        }
++                        text("Result unknown. Recheck accounts.")
++                    }
++                },
++            };
++            self.results.push(format!("{label} · {status}"));
++            if self.finish.is_some() {
++                break;
 +            }
 +        }
-+        Ok(None)
++        self.cancel();
++        self.reorder();
++        if self.order.is_empty() && !self.query.is_empty() {
++            self.query.clear();
++            self.reorder();
++        }
++        if let Some(&retry) = self.marked.first() {
++            self.selected = retry;
++            return Ok(());
++        }
++        if !self.order.is_empty() {
++            self.selected = self.order[position.min(self.order.len() - 1)];
++        }
++        Ok(())
 +    }
 +}
 +
@@ -2419,7 +2931,11 @@
 +        20.. => Color::Yellow,
 +        _ => Color::Red,
 +    };
-+    let percent = if below_one { "<1%".into() } else { format!("{left}%") };
++    let percent = if below_one {
++        "<1%".into()
++    } else {
++        format!("{left}%")
++    };
 +    let mut line = Line::from(vec![
 +        Span::raw(format!("    {label:<7} ")),
 +        Span::styled(format!("{percent:>4}"), color),
@@ -2428,7 +2944,11 @@
 +        return line;
 +    };
 +    let time = time.with_timezone(&Local);
-+    let format = if time.date_naive() == now.date_naive() { "%H:%M" } else { "%m/%d %H:%M" };
++    let format = if time.date_naive() == now.date_naive() {
++        "%H:%M"
++    } else {
++        "%m/%d %H:%M"
++    };
 +    let absolute = time.format(format).to_string();
 +    let minutes = (time.timestamp() - now.timestamp() + 59) / 60;
 +    let countdown = match minutes {
@@ -2449,12 +2969,31 @@
 +}
 +
 +impl Row {
-+    fn lines(&self, width: usize, selected: bool, now: DateTime<Local>) -> Vec<Line<'static>> {
-+        let cursor = if selected { "› " } else { "  " };
++    fn lines(
++        &self,
++        width: usize,
++        selected: bool,
++        marked: bool,
++        now: DateTime<Local>,
++    ) -> Vec<Line<'static>> {
++        let cursor = match (selected, marked) {
++            (true, true) => "›✓",
++            (false, true) => " ✓",
++            (true, false) => "› ",
++            (false, false) => "  ",
++        };
 +        let active = if self.account.is_active { "● " } else { "  " };
-+        let plan = self.usage.as_ref().and_then(|u| u.plan_type)
-+            .map(crate::status::plan_type_display_name).unwrap_or_default();
-+        let suffix = if plan.is_empty() { String::new() } else { format!("  {plan}") };
++        let plan = self
++            .usage
++            .as_ref()
++            .and_then(|u| u.plan_type)
++            .map(crate::status::plan_type_display_name)
++            .unwrap_or_default();
++        let suffix = if plan.is_empty() {
++            String::new()
++        } else {
++            format!("  {plan}")
++        };
 +        let split = width < 14 + display_width(&suffix);
 +        let space = width.saturating_sub(4 + if split { 0 } else { display_width(&suffix) });
 +        let name = middle_label(&self.label, space);
@@ -2519,17 +3058,27 @@
 +            SpendControlUnit::Credit => "credits",
 +            SpendControlUnit::Usd => "USD",
 +        };
-+        lines.push(Line::from(format!("    Monthly {}/{} {unit}", cap.used, cap.limit)));
++        lines.push(Line::from(format!(
++            "    Monthly {}/{} {unit}",
++            cap.used, cap.limit
++        )));
 +        if cap.limit != "unlimited" {
 +            lines.push(quota_line(
-+                "left".into(), cap.remaining_percent,
++                "left".into(),
++                cap.remaining_percent,
 +                cap.remaining_percent == 0 && limit.spend_control_reached == Some(false),
-+                Some(cap.resets_at), now, width,
++                Some(cap.resets_at),
++                now,
++                width,
 +            ));
 +        }
 +    }
 +    if let Some(credits) = &limit.credits {
-+        let balance = match (credits.unlimited, credits.balance.as_deref(), credits.has_credits) {
++        let balance = match (
++            credits.unlimited,
++            credits.balance.as_deref(),
++            credits.has_credits,
++        ) {
 +            (true, _, _) => "Unlimited",
 +            (_, Some(balance), _) => balance,
 +            (_, _, true) => "Available",
@@ -2550,15 +3099,78 @@
 +        }
 +        let mut draw = |index: usize, line: &Line<'_>| {
 +            if index < height {
-+                frame.render_widget_ref(line, Rect::new(
-+                    area.x + pad, area.y + index as u16, width as u16, 1,
-+                ));
++                frame.render_widget_ref(
++                    line,
++                    Rect::new(area.x + pad, area.y + index as u16, width as u16, 1),
++                );
 +            }
 +        };
-+        if self.confirm_sign_out {
-+            let label = middle_label(&self.rows[self.selected].label, width);
-+            draw(0, &Line::from(label).bold());
-+            draw(1, &Line::from(crate::provider_guard::text("Sign out? y confirm · Esc cancel")).red());
++        if !self.results.is_empty() || self.confirm.is_some() {
++            let (title, mut body, controls, offset) = match &mut self.confirm {
++                Some(c) => {
++                    let title = match (c.local, c.second) {
++                        (true, false) => text("Remove locally? 1/2"),
++                        (true, true) => text("Confirm local removal 2/2"),
++                        (false, false) => text("Sign out? 1/2"),
++                        (false, true) => text("Confirm sign-out 2/2"),
++                    };
++                    let mut body = c
++                        .targets
++                        .iter()
++                        .enumerate()
++                        .map(|(n, &i)| {
++                            let label = &self.rows[i].label;
++                            format!("{}/{}  {label}", n + 1, c.targets.len())
++                        })
++                        .collect::<Vec<_>>();
++                    if self.replacing.is_some() {
++                        let next = &self.rows[self.selected].label;
++                        body.insert(0, format!("{} {next}", text("Switch to")));
++                    }
++                    if self.replacing.is_none() && self.rows[c.targets[0]].account.is_active {
++                        body.insert(0, text("Last login. Codex will close.").into());
++                    }
++                    body.push(text("Local conversation history will be kept.").into());
++                    if c.local {
++                        body.push(text("No server revocation.").into());
++                    }
++                    let controls = match c.allow {
++                        false => text("‹ Cancel ›   → Confirm"),
++                        true => text("← Cancel   ‹ Confirm ›"),
++                    };
++                    (title, body, controls, &mut c.offset)
++                }
++                None => (
++                    text("Results"),
++                    self.results.clone(),
++                    text("↑↓ Scroll · Enter OK"),
++                    &mut self.offset,
++                ),
++            };
++            if height < 4 || width < display_width(controls) {
++                if let Some(c) = &mut self.confirm {
++                    c.allow = false;
++                }
++                draw(0, &Line::from(text("Enlarge window")).yellow());
++                return;
++            }
++            draw(0, &Line::from(title).bold());
++            let lines = crate::wrapping::word_wrap_lines(
++                body.drain(..).map(Line::from).collect::<Vec<_>>(),
++                width,
++            );
++            let capacity = height - 3;
++            *offset = (*offset).min(lines.len().saturating_sub(capacity));
++            for (index, line) in lines.iter().skip(*offset).take(capacity).enumerate() {
++                draw(index + 1, line);
++            }
++            if self.confirm.is_some() {
++                draw(
++                    height - 2,
++                    &Line::from(text("↑↓ Scroll · Esc cancel")).dim(),
++                );
++            }
++            draw(height - 1, &Line::from(controls).bold());
 +            return;
 +        }
 +        if let Some(sign_out) = self.sign_out {
@@ -2579,7 +3191,10 @@
 +                };
 +                draw(y + offset + i, &line);
 +            }
-+            draw(y + 4, &Line::from("Enter select · Esc back").style(secondary_text_style()));
++            draw(
++                y + 4,
++                &Line::from("Enter select · Esc back").style(secondary_text_style()),
++            );
 +            return;
 +        }
 +        let sort = match self.sort {
@@ -2595,10 +3210,23 @@
 +            let hint = "    Left · Resets";
 +            let mut heading = Line::from(Span::raw(title).bold());
 +            if heading.width() + display_width(hint) <= width {
-+                heading.spans.push(Span::styled(hint, secondary_text_style()));
++                heading
++                    .spans
++                    .push(Span::styled(hint, secondary_text_style()));
 +            }
 +            if self.recovery {
-+                heading = Line::from(crate::provider_guard::text("Login expired · Choose an account")).red();
++                heading = Line::from(crate::provider_guard::text(
++                    "Login expired · Choose an account",
++                ))
++                .red();
++            }
++            if self.logout {
++                let count = self.marked.len();
++                heading =
++                    Line::from(format!("{} {count}/{total} · {sort}", text("Sign out"))).bold();
++            }
++            if let Some(i) = self.replacing {
++                heading = Line::from(format!("{} {}", text("Replace"), self.rows[i].label)).bold();
 +            }
 +            draw(0, &heading);
 +        }
@@ -2616,7 +3244,14 @@
 +        let mut selected = 0..0;
 +        for &i in &self.order {
 +            let start = lines.len();
-+            lines.extend(self.rows[i].lines(width, self.selected == i, now));
++            let mut entry =
++                self.rows[i].lines(width, self.selected == i, self.marked.contains(&i), now);
++            if self.disabled(&self.rows[i])
++                && let Some(title) = entry.first_mut()
++            {
++                *title = std::mem::take(title).dim();
++            }
++            lines.extend(entry);
 +            if self.selected == i {
 +                selected = start..lines.len();
 +            }
@@ -2632,7 +3267,8 @@
 +        self.scroll = if self.overflow > 0 {
 +            selected.start + self.within
 +        } else {
-+            self.scroll.min(selected.start)
++            self.scroll
++                .min(selected.start)
 +                .max(selected.end.saturating_sub(available))
 +                .min(lines.len().saturating_sub(available))
 +        };
@@ -2640,27 +3276,56 @@
 +            draw(header + i, line);
 +        }
 +        if self.recovery && !self.searching {
-+            let active = self.rows.get(self.selected).is_some_and(|row| row.account.is_active);
++            let active = self
++                .rows
++                .get(self.selected)
++                .is_some_and(|row| row.account.is_active);
 +            let action = match active {
 +                true => crate::provider_guard::text("Enter sign in again · Esc exit"),
 +                false => crate::provider_guard::text("Enter select · R refresh · Esc exit"),
 +            };
-+            let more = match active && self.rows.len() > 1 {
-+                true => crate::provider_guard::text("A add · Switch before signing out"),
-+                false => crate::provider_guard::text("A add · D sign out"),
-+            };
++            let more = text("A add · D sign out");
 +            for (i, hint) in [action, more].iter().take(footer).enumerate() {
-+                draw(height - footer + i, &Line::from(*hint).style(secondary_text_style()));
++                draw(
++                    height - footer + i,
++                    &Line::from(*hint).style(secondary_text_style()),
++                );
++            }
++            return;
++        }
++        if self.logout || self.busy || self.notice.is_some() || self.replacing.is_some() {
++            let first = match (self.busy, self.notice) {
++                (true, _) => text("Task, voice or draft · Active locked"),
++                (_, Some(message)) => message,
++                _ => text("↑↓ Enter · R refresh · Esc back"),
++            };
++            let second = match (self.replacing.is_some(), self.logout, self.searching) {
++                (_, _, true) => text("Enter end search · Esc clear"),
++                (true, _, _) => text("Choose an available account"),
++                (_, true, _) => text("Space mark · Ctrl+A all · Enter"),
++                _ => text("R refresh · A add · D remove"),
++            };
++            for (i, hint) in [first, second].iter().take(footer).enumerate() {
++                draw(
++                    height - footer + i,
++                    &Line::from(*hint).style(secondary_text_style()),
++                );
 +            }
 +            return;
 +        }
 +        let hints = match (self.searching, width) {
 +            (true, _) => ["↑↓ move · Enter select", "Esc clear search"],
-+            (_, 38..) => ["↑↓ move · Enter select · Esc close", "R refresh · A add · D remove"],
++            (_, 38..) => [
++                "↑↓ move · Enter select · Esc close",
++                "R refresh · A add · D remove",
++            ],
 +            _ => ["↑↓ Enter Esc", "R refresh A add D remove"],
 +        };
 +        for (i, hint) in hints.iter().take(footer).enumerate() {
-+            draw(height - footer + i, &Line::from(*hint).style(secondary_text_style()));
++            draw(
++                height - footer + i,
++                &Line::from(*hint).style(secondary_text_style()),
++            );
 +        }
 +    }
 +}
@@ -2670,19 +3335,23 @@
 +    use super::*;
 +
 +    fn picker() -> Picker {
-+        let mut page = Picker::new(["z", "Alice", "b"].into_iter().enumerate().map(|(i, name)| {
-+            AccountSession {
-+                session_id: name.into(),
-+                email: Some(format!("{name}@example.test")),
-+                display_name: None,
-+                user_id: None,
-+                image_url: None,
-+                last_used_at: i as i64,
-+                is_active: i == 0,
-+                selected_workspace_account_id: Some("shared".into()),
-+                workspaces: Vec::new(),
-+            }
-+        }).collect());
++        let mut page = Picker::new(
++            ["z", "Alice", "b"]
++                .into_iter()
++                .enumerate()
++                .map(|(i, name)| AccountSession {
++                    session_id: name.into(),
++                    email: Some(format!("{name}@example.test")),
++                    display_name: None,
++                    user_id: None,
++                    image_url: None,
++                    last_used_at: i as i64,
++                    is_active: i == 0,
++                    selected_workspace_account_id: Some("shared".into()),
++                    workspaces: Vec::new(),
++                })
++                .collect(),
++        );
 +        for row in &mut page.rows {
 +            row.loading = false;
 +        }
@@ -2704,7 +3373,9 @@
 +        assert_eq!(pending.into_iter().collect::<Vec<_>>(), [1]);
 +        assert!(page.choose().is_none());
 +        page.rows[1].loading = false;
-+        assert!(matches!(page.choose(), Some(AccountAction::Switch { session, .. }) if session == "Alice"));
++        assert!(
++            matches!(page.choose(), Some(AccountAction::Switch { session, .. }) if session == "Alice")
++        );
 +        page.query = "missing".into();
 +        page.reorder();
 +        assert!(page.choose().is_none());
@@ -2723,32 +3394,143 @@
 +        assert!(page.choose().is_none());
 +        assert!(matches!(page.choose(), Some(AccountAction::Reauthenticate(id)) if id == "z"));
 +        page.navigate(true, 1);
-+        assert!(matches!(page.choose(), Some(AccountAction::PickReplacement { session, .. }) if session == "z"));
-+        page.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut VecDeque::new());
++        page.choose();
++        assert_eq!(page.replacing, Some(0));
++        page.key(
++            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
++            &mut VecDeque::new(),
++        );
 +        assert_eq!(page.sign_out, None);
 +    }
 +
 +    #[test]
-+    fn recovery_selection_is_manual_and_sign_out_is_explicit() {
++    fn two_steps_default_to_cancel_and_ignore_repeated_enter() {
 +        let mut page = picker();
++        page.logout = true;
++        let mut todo = VecDeque::new();
++        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
++        page.choose();
++        assert!(page.key(press(KeyCode::Enter), &mut todo).is_none());
++        assert!(page.confirm.is_none());
++        page.choose();
++        for step in 1..=2 {
++            let c = page.confirm.as_ref().unwrap();
++            assert_eq!(c.targets, [1]);
++            assert!(!c.allow);
++            assert_eq!(c.second, step == 2);
++            page.key(press(KeyCode::Right), &mut todo);
++            let mut key = press(KeyCode::Enter);
++            key.kind = KeyEventKind::Repeat;
++            assert!(page.key(key, &mut todo).is_none());
++            assert_eq!(
++                matches!(
++                    page.key(press(KeyCode::Enter), &mut todo),
++                    Some(AccountAction::Apply)
++                ),
++                step == 2
++            );
++        }
++        page.suspend();
++        assert!(!page.confirm.as_ref().unwrap().allow);
++        assert!(!page.confirm.as_ref().unwrap().second);
++    }
++
++    #[test]
++    fn filtered_batch_omits_active_login_and_never_hides_targets() {
++        let mut page = picker();
++        page.logout = true;
++        let all = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
++        page.key(all, &mut VecDeque::new());
++        assert_eq!(page.marked, BTreeSet::from([1, 2]));
++        page.query = "Alice".into();
++        page.reorder();
++        assert_eq!(page.marked, BTreeSet::from([1]));
++        page.choose();
++        assert_eq!(page.confirm.unwrap().targets, [1]);
++    }
++
++    #[test]
++    fn busy_locks_only_active_logout_and_all_switches() {
++        let mut page = picker();
++        page.set_busy(true);
++        assert!(page.choose().is_none());
++        page.logout = true;
++        page.selected = 0;
++        page.choose();
++        assert!(page.replacing.is_none());
++        page.selected = 1;
++        page.choose();
++        assert_eq!(page.confirm.as_ref().unwrap().targets, [1]);
++        page.cancel();
++        page.set_busy(false);
++        page.selected = 0;
++        page.choose();
++        assert_eq!(page.replacing, Some(0));
++        assert_eq!(page.order, [1, 2]);
++        page.choose();
++        assert_eq!(page.confirm.as_ref().unwrap().targets, [0]);
++        page.set_busy(true);
++        assert!(page.confirm.is_none());
++        assert_eq!(page.selected, 0);
++    }
++
++    #[test]
++    fn recovery_and_local_remove_cannot_skip_confirmations() {
++        let mut page = picker();
++        let d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE);
++        page.key(d, &mut VecDeque::new());
++        assert!(page.confirm.as_ref().unwrap().local);
++        page.cancel();
 +        page.start_recovery();
 +        assert!(matches!(page.choose(), Some(AccountAction::Reauthenticate(id)) if id == "z"));
++        page.selected = 2;
++        page.key(d, &mut VecDeque::new());
++        assert!(!page.confirm.as_ref().unwrap().local);
++        assert!(
++            page.key(
++                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
++                &mut VecDeque::new()
++            )
++            .is_none()
++        );
++        assert!(!page.confirm.as_ref().unwrap().allow);
++    }
++
++    #[test]
++    fn last_login_uses_both_steps_and_removal_excludes_current() {
++        let mut page = picker();
++        page.rows.truncate(1);
++        page.reorder();
++        page.begin(true);
++        assert!(page.confirm.is_none());
++        page.logout = true;
++        page.choose();
++        assert!(page.replacing.is_none());
++        let c = page.confirm.as_ref().unwrap();
++        assert_eq!(c.targets, [0]);
++        assert!(!c.allow && !c.second);
 +        let mut pending = VecDeque::new();
-+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
-+        page.key(key('r'), &mut pending);
-+        assert!(pending.is_empty());
-+        page.key(key('d'), &mut pending);
-+        assert!(!page.confirm_sign_out);
-+        page.navigate(false, 1);
-+        assert!(matches!(page.choose(), Some(AccountAction::Switch { session, .. }) if session == "b"));
-+        page.key(key('d'), &mut pending);
-+        assert!(page.confirm_sign_out);
-+        assert!(page.key(key('n'), &mut pending).is_none());
-+        assert!(!page.confirm_sign_out);
-+        page.key(key('d'), &mut pending);
-+        page.navigate(false, 1);
-+        assert!(matches!(page.key(key('y'), &mut pending),
-+            Some(AccountAction::Logout { session, after: AfterLogout::Stay }) if session == "b"));
++        for key in [KeyCode::Right, KeyCode::Enter, KeyCode::Esc] {
++            assert!(
++                page.key(KeyEvent::new(key, KeyModifiers::NONE), &mut pending)
++                    .is_none()
++            );
++        }
++        assert!(page.confirm.is_none());
++    }
++
++    #[test]
++    fn changing_workspace_invalidates_frozen_target() {
++        let page = picker();
++        let mut list = page
++            .rows
++            .iter()
++            .map(|row| row.account.clone())
++            .collect::<Vec<_>>();
++        list.reverse();
++        assert!(page.unchanged(&list));
++        list[0].selected_workspace_account_id = None;
++        assert!(!page.unchanged(&list));
 +    }
 +
 +    #[test]
@@ -2765,7 +3547,7 @@
 +}
 --- /dev/null
 +++ b/codex-rs/tui/src/app/account_menu.rs
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,256 @@
 +//! Local ChatGPT account picker. Only display metadata and opaque choices reach the TUI.
 +mod picker;
 +
@@ -2773,23 +3555,22 @@
 +use super::AppRunControl;
 +use super::ExitReason;
 +use crate::app_event::AccountAction;
-+use crate::app_event::AfterLogout;
 +use crate::app_event::AppEvent;
 +use crate::app_event::ExitMode;
 +use crate::app_server_session::AppServerSession;
-+use crate::bottom_pane::SelectionItem;
-+use crate::bottom_pane::SelectionViewParams;
 +use crate::tui::Tui;
++use crate::tui::TuiEvent;
 +use codex_app_server_protocol::AccountSession;
 +use codex_app_server_protocol::AccountSessionsListParams;
 +use codex_app_server_protocol::AccountSessionsLogoutParams;
++use codex_app_server_protocol::AccountSessionsLogoutResponse;
 +use codex_app_server_protocol::AccountSessionsResponse;
 +use codex_app_server_protocol::AccountSessionsSwitchParams;
 +use codex_app_server_protocol::AccountSessionsSwitchResponse;
 +use codex_app_server_protocol::ClientRequest;
-+use codex_app_server_protocol::LogoutAccountResponse;
 +use color_eyre::eyre::Result;
 +use color_eyre::eyre::bail;
++pub(super) use picker::Picker;
 +
 +impl App {
 +    /// A successful switch retires every embedded thread. Relaunch after normal TUI shutdown.
@@ -2802,115 +3583,25 @@
 +        if !server.uses_embedded_app_server() {
 +            bail!("Use codex --no-daemon to manage local ChatGPT accounts.");
 +        }
-+        let handle = server.request_handle();
-+        let mut leaving = None;
-+        let logging_out = matches!(
-+            action,
-+            AccountAction::LogoutList | AccountAction::PickReplacement { .. }
-+        );
-+        if matches!(
-+            action,
-+            AccountAction::Switch { .. }
-+                | AccountAction::Reauthenticate(_)
-+                | AccountAction::Logout {
-+                    after: AfterLogout::Switch { .. } | AfterLogout::Close,
-+                    ..
-+                }
-+        ) && self.thread_views.iter_mut().any(|(_, view)| {
-+            let chat = &view.chat_widget;
-+            chat.is_user_turn_pending_or_running()
-+                || chat.realtime_conversation_is_running()
-+                || chat.has_queued_follow_up_messages()
-+                || !chat.composer_is_empty()
-+        }) {
-+            bail!("Finish active tasks and save or send drafts before changing accounts.");
-+        }
++        let logging_out = matches!(action, AccountAction::LogoutList);
 +        match action {
-+            AccountAction::Close => return Ok(AppRunControl::Continue),
 +            AccountAction::Switch { session, workspace } => {
++                if self.accounts_busy() {
++                    bail!("Finish active tasks and save or send drafts before changing accounts.");
++                }
 +                switch_account(server, session, workspace).await?;
 +                return Ok(AppRunControl::Exit(ExitReason::AccountSwitched));
-+            }
-+            AccountAction::PickReplacement { session, label } => leaving = Some((session, label)),
-+            AccountAction::ConfirmLogout {
-+                session,
-+                label,
-+                after,
-+            } => {
-+                let subtitle = match &after {
-+                    AfterLogout::Stay => "Your current account stays signed in.".into(),
-+                    AfterLogout::Close => {
-+                        "Last account. Codex will close. Local history will be kept.".into()
-+                    }
-+                    AfterLogout::Switch { label, .. } => {
-+                        format!("Switch to {label} and reopen Codex.")
-+                    }
-+                };
-+                self.chat_widget.show_selection_view(SelectionViewParams {
-+                    title: Some(format!("Sign out of {label}?")),
-+                    subtitle: Some(subtitle),
-+                    items: vec![
-+                        SelectionItem {
-+                            name: "Cancel".into(),
-+                            dismiss_on_select: true,
-+                            ..Default::default()
-+                        },
-+                        SelectionItem {
-+                            name: "Sign out".into(),
-+                            require_explicit_confirmation: true,
-+                            actions: vec![Box::new(move |tx| {
-+                                tx.send(AppEvent::AccountMenu(AccountAction::Logout {
-+                                    session: session.clone(),
-+                                    after: after.clone(),
-+                                }));
-+                            })],
-+                            dismiss_on_select: true,
-+                            ..Default::default()
-+                        },
-+                    ],
-+                    ..SelectionViewParams::confirmation()
-+                });
-+                return Ok(AppRunControl::Continue);
-+            }
-+            AccountAction::Logout { session, after } => {
-+                if let AfterLogout::Switch {
-+                    session, workspace, ..
-+                } = &after
-+                {
-+                    switch_account(server, session.clone(), workspace.clone()).await?;
-+                }
-+                let result = handle
-+                    .request_typed::<LogoutAccountResponse>(ClientRequest::AccountSessionsLogout {
-+                        request_id: server.next_request_id(),
-+                        params: AccountSessionsLogoutParams {
-+                            session_id: session,
-+                            last_account: matches!(after, AfterLogout::Close),
-+                        },
-+                    })
-+                    .await;
-+                if matches!(after, AfterLogout::Switch { .. }) {
-+                    return Ok(AppRunControl::Exit(match result {
-+                        Ok(_) => ExitReason::AccountSwitched,
-+                        Err(_) => ExitReason::Fatal("Account switched, but sign-out could not be confirmed. Reopen Codex and check /account.".into()),
-+                    }));
-+                }
-+                result?;
-+                if matches!(after, AfterLogout::Close) {
-+                    self.show_shutdown_feedback(tui)?;
-+                    return Ok(self.handle_exit_mode(server, ExitMode::ShutdownFirst).await);
-+                }
-+                self.chat_widget.add_info_message(
-+                    "Signed out of the selected account on this device.".into(),
-+                    None,
-+                );
-+                return Ok(AppRunControl::Continue);
 +            }
 +            AccountAction::Add | AccountAction::Reauthenticate(_) => {
 +                let target = match action {
 +                    AccountAction::Reauthenticate(session) => Some(session),
 +                    _ => None,
 +                };
-+                let reauth = target.is_some();
++                let reauth =
++                    target.is_some() && target == list_accounts(server).await?.active_session_id;
++                if reauth && self.accounts_busy() {
++                    bail!("Finish active tasks and save or send drafts before changing accounts.");
++                }
 +                let mut pending = Vec::new();
 +                let result = Box::pin(crate::onboarding::onboarding_screen::run_add_account(
 +                    tui,
@@ -2928,82 +3619,105 @@
 +                    return Ok(AppRunControl::Exit(ExitReason::AccountSwitched));
 +                }
 +            }
-+            AccountAction::ConfirmRemoval { session, label } => {
-+                self.chat_widget.show_selection_view(SelectionViewParams {
-+                    title: Some(format!("Remove {label} from this device?")),
-+                    subtitle: Some("Local conversation history will be kept.".into()),
-+                    items: vec![
-+                        SelectionItem {
-+                            name: "Cancel".into(),
-+                            actions: vec![Box::new(|tx| {
-+                                tx.send(AppEvent::AccountMenu(AccountAction::List))
-+                            })],
-+                            dismiss_on_select: true,
-+                            ..Default::default()
-+                        },
-+                        SelectionItem {
-+                            name: "Remove account".into(),
-+                            require_explicit_confirmation: true,
-+                            actions: vec![Box::new(move |tx| {
-+                                tx.send(AppEvent::AccountMenu(AccountAction::Remove(
-+                                    session.clone(),
-+                                )));
-+                            })],
-+                            dismiss_on_select: true,
-+                            ..Default::default()
-+                        },
-+                    ],
-+                    ..SelectionViewParams::confirmation()
-+                });
-+                return Ok(AppRunControl::Continue);
-+            }
-+            AccountAction::Remove(session_id) => {
-+                handle
-+                    .request_typed::<AccountSessionsResponse>(
-+                        ClientRequest::AccountSessionsRemove {
-+                            request_id: server.next_request_id(),
-+                            params: AccountSessionsLogoutParams {
-+                                session_id,
-+                                last_account: false,
-+                            },
-+                        },
-+                    )
-+                    .await?;
-+            }
 +            AccountAction::List | AccountAction::LogoutList => {}
++            _ => return Ok(AppRunControl::Continue),
 +        }
-+        let response = list_accounts(server).await?;
-+        if logging_out {
-+            let title = match &leaving {
-+                Some((id, label)) => {
-+                    if response.active_session_id.as_ref() != Some(id)
-+                        || response.sessions.len() < 2
-+                    {
-+                        bail!("Account list changed. Reopen /logout.");
-+                    }
-+                    format!("After signing out of {label}, switch to")
-+                }
-+                None => "Sign out of which account?".into(),
-+            };
-+            self.chat_widget.show_selection_view(SelectionViewParams {
-+                title: Some(title),
-+                subtitle: Some("Local conversation history will be kept.".into()),
-+                items: logout_rows(response.sessions, leaving),
-+                ..SelectionViewParams::picker()
-+            });
++        let mut page = Picker::new(list_accounts(server).await?.sessions);
++        page.logout = logging_out;
++        self.account_picker = Some(Box::new(page));
++        tui.frame_requester().schedule_frame();
++        Ok(AppRunControl::Continue)
++    }
++
++    fn accounts_busy(&mut self) -> bool {
++        self.thread_views.iter_mut().any(|(_, view)| {
++            let chat = &view.chat_widget;
++            chat.is_user_turn_pending_or_running()
++                || chat.realtime_conversation_is_running()
++                || chat.has_queued_follow_up_messages()
++                || !chat.composer_is_empty()
++        })
++    }
++
++    pub(super) fn suspend_account_picker(&mut self, tui: &mut Tui) -> Result<()> {
++        if let Some(page) = &mut self.account_picker
++            && page.visible
++        {
++            page.suspend();
++            tui.leave_alt_screen()?;
++        }
++        Ok(())
++    }
++
++    pub(super) async fn handle_account_input(
++        &mut self,
++        tui: &mut Tui,
++        server: &mut AppServerSession,
++        event: TuiEvent,
++    ) -> Result<AppRunControl> {
++        let Some(mut page) = self.account_picker.take() else {
++            return Ok(AppRunControl::Continue);
++        };
++        page.set_busy(self.accounts_busy());
++        let current = self.chat_widget.quota_provider_id();
++        if current != self.config.model_provider_id
++            || self.chat_widget.config_ref().model_providers.get(current)
++                != Some(&self.config.model_provider)
++            || !server.uses_embedded_app_server()
++        {
++            tui.leave_alt_screen()?;
++            self.chat_widget.add_error_message(
++                crate::provider_guard::text(
++                    "Provider settings changed. Restart Codex to manage accounts.",
++                )
++                .into(),
++            );
 +            return Ok(AppRunControl::Continue);
 +        }
-+        let picked = Box::pin(Self::pick_account(Some(self), tui, server, response.sessions)).await;
++        if !page.visible {
++            tui.enter_alt_screen()?;
++            page.visible = true;
++        }
++        let result = Box::pin(page.step(tui, server, &self.config, event)).await;
++        if matches!(result, Ok(None)) {
++            self.account_picker = Some(page);
++            return Ok(AppRunControl::Continue);
++        }
++        tui.leave_alt_screen()?;
 +        tui.frame_requester().schedule_frame();
-+        if let Some(action) = picked? {
-+            self.app_event_tx.send(AppEvent::AccountMenu(action));
++        match result {
++            Ok(Some(AccountAction::SignedOut)) => {
++                self.show_shutdown_feedback(tui)?;
++                return Ok(self.handle_exit_mode(server, ExitMode::ShutdownFirst).await);
++            }
++            Ok(Some(AccountAction::Restart)) => {
++                return Ok(AppRunControl::Exit(ExitReason::AccountSwitched));
++            }
++            Ok(Some(AccountAction::Close)) | Ok(None) => {}
++            Ok(Some(action)) => self.app_event_tx.send(AppEvent::AccountMenu(action)),
++            Err(error) => self.chat_widget.add_error_message(error.to_string()),
 +        }
 +        Ok(AppRunControl::Continue)
 +    }
 +}
 +
++pub(crate) async fn standalone_logout(
++    tui: &mut Tui,
++    server: &mut AppServerSession,
++    config: &crate::legacy_core::config::Config,
++) -> Result<()> {
++    if let Some(message) = crate::provider_guard::route(config).await.blocked() {
++        bail!("{message}");
++    }
++    let mut page = Picker::new(list_accounts(server).await?.sessions);
++    page.logout = true;
++    page.run(tui, server, config).await?;
++    Ok(())
++}
++
 +async fn list_accounts(server: &mut AppServerSession) -> Result<AccountSessionsResponse> {
-+    let response = server.request_handle()
++    let response = server
++        .request_handle()
 +        .request_typed::<AccountSessionsResponse>(ClientRequest::AccountSessionsList {
 +            request_id: server.next_request_id(),
 +            params: AccountSessionsListParams {
@@ -3012,9 +3726,7 @@
 +        })
 +        .await?;
 +    if !response.supports_chatgpt_account_switching {
-+        bail!(
-+            "Account switching requires a managed ChatGPT login and chatgpt_account_switching."
-+        );
++        bail!("Account switching requires a managed ChatGPT login and chatgpt_account_switching.");
 +    }
 +    Ok(response)
 +}
@@ -3027,7 +3739,9 @@
 +) -> Result<crate::AppExitInfo> {
 +    loop {
 +        let response = list_accounts(server).await?;
-+        let action = Box::pin(App::pick_account(None, tui, server, response.sessions)).await?;
++        let mut page = Picker::new(response.sessions);
++        page.start_recovery();
++        let action = Box::pin(page.run(tui, server, config)).await?;
 +        let action = match action {
 +            None | Some(AccountAction::Close) => return Ok(crate::AppExitInfo::default()),
 +            Some(action) => action,
@@ -3047,25 +3761,19 @@
 +                let active = target.is_some() && target == response.active_session_id;
 +                let mut pending = Vec::new();
 +                let success = Box::pin(crate::onboarding::onboarding_screen::run_add_account(
-+                    tui, server, config, local_settings, &mut pending, target,
-+                )).await?;
++                    tui,
++                    server,
++                    config,
++                    local_settings,
++                    &mut pending,
++                    target,
++                ))
++                .await?;
 +                if !success || !active {
 +                    continue;
 +                }
 +            }
-+            AccountAction::Logout { session, after } => {
-+                let last_account = matches!(after, AfterLogout::Close);
-+                server.request_handle()
-+                    .request_typed::<LogoutAccountResponse>(ClientRequest::AccountSessionsLogout {
-+                        request_id: server.next_request_id(),
-+                        params: AccountSessionsLogoutParams { session_id: session, last_account },
-+                    })
-+                    .await?;
-+                if last_account {
-+                    return Ok(crate::AppExitInfo::default());
-+                }
-+                continue;
-+            }
++            AccountAction::Restart => {}
 +            _ => return Ok(crate::AppExitInfo::default()),
 +        }
 +        return Ok(crate::AppExitInfo {
@@ -3096,124 +3804,6 @@
 +    }
 +    bail!("Sign in again to use this workspace.");
 +}
-+
-+fn logout_rows(
-+    sessions: Vec<AccountSession>,
-+    leaving: Option<(String, String)>,
-+) -> Vec<SelectionItem> {
-+    let last = sessions.len() == 1;
-+    sessions
-+        .into_iter()
-+        .enumerate()
-+        .filter_map(|(i, account)| {
-+            if leaving.is_some() && account.is_active {
-+                return None;
-+            }
-+            let name = account
-+                .email
-+                .or(account.display_name)
-+                .unwrap_or_else(|| format!("Account {}", i + 1));
-+            let label = name.clone();
-+            let session = account.session_id;
-+            let active = account.is_active;
-+            let workspace = account.selected_workspace_account_id;
-+            let leaving = leaving.clone();
-+            Some(SelectionItem {
-+                name,
-+                is_current: active,
-+                is_disabled: leaving.is_some() && workspace.is_none(),
-+                require_explicit_confirmation: true,
-+                dismiss_on_select: true,
-+                actions: vec![Box::new(move |tx| {
-+                    let action = match &leaving {
-+                        Some((id, old_label)) => {
-+                            let Some(workspace) = &workspace else { return };
-+                            AccountAction::ConfirmLogout {
-+                                session: id.clone(),
-+                                label: old_label.clone(),
-+                                after: AfterLogout::Switch {
-+                                    session: session.clone(),
-+                                    workspace: workspace.clone(),
-+                                    label: label.clone(),
-+                                },
-+                            }
-+                        }
-+                        None if active && !last => AccountAction::PickReplacement {
-+                            session: session.clone(),
-+                            label: label.clone(),
-+                        },
-+                        None => AccountAction::ConfirmLogout {
-+                            session: session.clone(),
-+                            label: label.clone(),
-+                            after: if active {
-+                                AfterLogout::Close
-+                            } else {
-+                                AfterLogout::Stay
-+                            },
-+                        },
-+                    };
-+                    tx.send(AppEvent::AccountMenu(action));
-+                })],
-+                ..Default::default()
-+            })
-+        })
-+        .collect()
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+    use pretty_assertions::assert_eq;
-+
-+    #[test]
-+    fn logout_targets_logins_even_when_accounts_share_a_workspace() {
-+        let accounts = (0..4)
-+            .map(|i| AccountSession {
-+                session_id: format!("session-{i}"),
-+                email: Some(format!("user-{i}@example.test")),
-+                display_name: None,
-+                user_id: None,
-+                image_url: None,
-+                last_used_at: 0,
-+                is_active: i == 0,
-+                selected_workspace_account_id: Some("shared".into()),
-+                workspaces: vec![],
-+            })
-+            .collect::<Vec<_>>();
-+        let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
-+        let tx = crate::app_event_sender::AppEventSender::for_app(send);
-+        let logout = logout_rows(accounts.clone(), None);
-+        assert_eq!(logout.len(), 4);
-+        logout[0].actions[0](&tx);
-+        let Ok(AppEvent::AccountMenu(AccountAction::PickReplacement { session, label })) =
-+            events.try_recv()
-+        else {
-+            panic!("expected replacement picker");
-+        };
-+        let choices = logout_rows(accounts.clone(), Some((session, label)));
-+        assert_eq!(choices.len(), 3);
-+        choices[1].actions[0](&tx);
-+        assert!(
-+            matches!(events.try_recv(), Ok(AppEvent::AccountMenu(AccountAction::ConfirmLogout {
-+            session, after: AfterLogout::Switch { session: next, .. }, ..
-+        })) if session == "session-0" && next == "session-2")
-+        );
-+        logout[3].actions[0](&tx);
-+        assert!(
-+            matches!(events.try_recv(), Ok(AppEvent::AccountMenu(AccountAction::ConfirmLogout {
-+            session, after: AfterLogout::Stay, ..
-+        })) if session == "session-3")
-+        );
-+        logout_rows(vec![accounts[0].clone()], None)[0].actions[0](&tx);
-+        assert!(matches!(
-+            events.try_recv(),
-+            Ok(AppEvent::AccountMenu(AccountAction::ConfirmLogout {
-+                after: AfterLogout::Close,
-+                ..
-+            }))
-+        ));
-+    }
-+}
 --- a/codex-rs/tui/src/app/event_dispatch.rs
 +++ b/codex-rs/tui/src/app/event_dispatch.rs
 @@ -82,6 +82,19 @@
@@ -3236,10 +3826,23 @@
          let from_agents_overview = matches!(event, AppEvent::ForkAgentsOverviewThreadReady { .. });
          let event = if let AppEvent::ForkAgentsOverviewThreadReady { thread_id } = event {
              if self.current_displayed_thread_id() != Some(thread_id)
-@@ -1478,6 +1491,19 @@
+@@ -1478,19 +1491,16 @@
                      }
                  }
              },
+-            AppEvent::Logout => match app_server.logout_account().await {
+-                Ok(()) => {
+-                    self.show_shutdown_feedback(tui)?;
+-                    return Ok(self
+-                        .handle_exit_mode(app_server, ExitMode::ShutdownFirst)
+-                        .await);
+-                }
+-                Err(err) => {
+-                    tracing::error!("failed to logout: {err}");
+-                    self.chat_widget
+-                        .add_error_message(format!("Logout failed: {err}"));
+-                }
+-            },
 +            AppEvent::AccountMenu(action) => {
 +                match Box::pin(self.account_menu(tui, app_server, action)).await {
 +                    Ok(AppRunControl::Continue) => {}
@@ -3247,15 +3850,12 @@
 +                    Err(error) => self.chat_widget.add_error_message(error.to_string()),
 +                }
 +            }
-+            AppEvent::Logout if self.chat_widget.has_chatgpt_account() || !matches!(
-+                self.chat_widget.status_account_display(),
-+                Some(crate::status::StatusAccountDisplay::ApiKey)
-+            ) => {
++            AppEvent::Logout => {
 +                self.app_event_tx.send(AppEvent::AccountMenu(crate::app_event::AccountAction::LogoutList));
 +            }
-             AppEvent::Logout => match app_server.logout_account().await {
-                 Ok(()) => {
-                     self.show_shutdown_feedback(tui)?;
+             AppEvent::FatalExitRequest(message) => {
+                 return Ok(AppRunControl::Exit(ExitReason::Fatal(message)));
+             }
 --- a/codex-rs/tui/src/app/exit_summary.rs
 +++ b/codex-rs/tui/src/app/exit_summary.rs
 @@ -138,7 +138,7 @@
@@ -3292,7 +3892,15 @@
          if let Some(warning) = daemon_startup_warning {
              app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
                  history_cell::StartupWarningsCell::new(vec![warning]),
-@@ -2429,7 +2437,9 @@
+@@ -1453,6 +1461,7 @@
+             pending_managed_worktree_transition: None,
+             pending_managed_worktree_attach: None,
+             startup_protected_input_boundary: true,
++            account_picker: None,
+             startup_pending_protected_request: false,
+             account_email_request_id: None,
+             rate_limit_hard_stop_generation: 0,
+@@ -2429,7 +2438,9 @@
          };
          if matches!(
              exit_reason_result,
@@ -3313,7 +3921,15 @@
  mod account_status;
  mod agent_message_consolidation;
  mod agent_navigation;
-@@ -561,6 +562,7 @@
+@@ -310,6 +311,7 @@
+ mod sidebar_open_in_codex_tests;
+ mod sidebar_subagents;
+ mod sidebar_visibility;
++pub(crate) mod standalone_logout;
+ mod startup;
+ pub(crate) mod startup_bootstrap;
+ mod startup_prompts;
+@@ -561,6 +563,7 @@
  pub enum ExitReason {
      #[default]
      UserRequested,
@@ -3321,23 +3937,36 @@
      TurnInterrupted,
      Fatal(String),
  }
+@@ -713,6 +716,7 @@
+     startup_protected_input_boundary: bool,
+     /// Keeps that boundary armed while an approval waits for the typing-idle timer or a visible
+     /// modal's terminal input has not settled.
++    account_picker: Option<Box<account_menu::Picker>>,
+     startup_pending_protected_request: bool,
+     /// Invalidates in-flight full rate-limit reads when a newer rolling hard stop arrives.
+     account_email_request_id: Option<Box<account_status::AccountEmailRequestId>>,
+@@ -890,6 +894,15 @@
+         #[cfg(unix)]
+         if let Some(message) = tui.event_broker.take_suspend_timeout_message() {
+             self.chat_widget.add_error_message(message.into());
++        }
++        if self.account_picker.is_some() {
++            if !self.chat_widget.has_pending_protected_request()
++                && !self.chat_widget.has_active_view()
++                && !self.has_queued_startup_protected_request()
++            {
++                return Box::pin(self.handle_account_input(tui, app_server, event)).await;
++            }
++            self.suspend_account_picker(tui)?;
+         }
+         if let TuiEvent::Key(key) = &mut event {
+             *key = self.resolve_key_layout(tui, *key);
 --- a/codex-rs/tui/src/app_event.rs
 +++ b/codex-rs/tui/src/app_event.rs
-@@ -332,6 +332,54 @@
+@@ -343,6 +343,28 @@
      }
  }
 
-+#[derive(Clone)]
-+pub(crate) enum AfterLogout {
-+    Stay,
-+    Close,
-+    Switch {
-+        session: String,
-+        workspace: String,
-+        label: String,
-+    },
-+}
-+
 +pub(crate) enum AccountAction {
 +    Close,
 +    List,
@@ -3348,24 +3977,9 @@
 +        workspace: String,
 +    },
 +    LogoutList,
-+    PickReplacement {
-+        session: String,
-+        label: String,
-+    },
-+    ConfirmLogout {
-+        session: String,
-+        label: String,
-+        after: AfterLogout,
-+    },
-+    Logout {
-+        session: String,
-+        after: AfterLogout,
-+    },
-+    ConfirmRemoval {
-+        session: String,
-+        label: String,
-+    },
-+    Remove(String),
++    Apply,
++    SignedOut,
++    Restart,
 +}
 +
 +// Event diagnostics must not include account identifiers or email addresses.
@@ -3378,7 +3992,7 @@
  #[allow(clippy::large_enum_variant)]
  #[derive(Debug, IntoStaticStr)]
  pub(crate) enum AppEvent {
-@@ -933,6 +981,8 @@
+@@ -965,6 +987,8 @@
          action: RunningTaskExitAction,
          thread_id: ThreadId,
      },
@@ -4140,14 +4754,19 @@
                  | SlashCommand::Copy
                  | SlashCommand::Raw
          )
-@@ -289,6 +292,7 @@
+@@ -289,10 +292,11 @@
              | SlashCommand::Plan
              | SlashCommand::Cd
              | SlashCommand::Clear
-+            | SlashCommand::Account
-             | SlashCommand::Logout
+-            | SlashCommand::Logout
              | SlashCommand::MemoryDrop
              | SlashCommand::MemoryUpdate => false,
+             SlashCommand::Diff
++            | SlashCommand::Account
++            | SlashCommand::Logout
+             | SlashCommand::Archive
+             | SlashCommand::Resume
+             | SlashCommand::Model
 --- a/codex-rs/app-server/src/request_processors/account_processor/workspace_routing.rs
 +++ b/codex-rs/app-server/src/request_processors/account_processor/workspace_routing.rs
 @@ -17,6 +17,7 @@
@@ -4210,7 +4829,15 @@
      {
 --- a/codex-rs/tui/src/app_server_session.rs
 +++ b/codex-rs/tui/src/app_server_session.rs
-@@ -275,6 +275,22 @@
+@@ -81,7 +81,6 @@
+ use codex_app_server_protocol::GetAccountRateLimitsResponse;
+ use codex_app_server_protocol::GetAccountResponse;
+ use codex_app_server_protocol::JSONRPCErrorError;
+-use codex_app_server_protocol::LogoutAccountResponse;
+ use codex_app_server_protocol::MemoryResetResponse;
+ use codex_app_server_protocol::Model as ApiModel;
+ use codex_app_server_protocol::NewThreadModelDefaults;
+@@ -275,6 +274,22 @@
      color_eyre::Report::new(err).wrap_err(message)
  }
 
@@ -4233,7 +4860,7 @@
  pub(crate) fn is_method_not_found(error: &TypedRequestError) -> bool {
      let TypedRequestError::Server { method, source } = error else {
          return false;
-@@ -441,6 +457,7 @@
+@@ -441,6 +456,7 @@
      thread_params_mode: ThreadParamsMode,
      /// Explicit CLI provider selection, distinct from resolved configuration defaults.
      pub(crate) model_provider_override: Option<String>,
@@ -4241,7 +4868,7 @@
      history_support: ThreadHistorySupport,
      pub(crate) thread_settings_update_supported: bool,
      cloud_turn_settings: user_message_submission::PendingCloudTurnSettings,
-@@ -747,6 +764,7 @@
+@@ -747,6 +763,7 @@
              remote_cwd_override: None,
              thread_params_mode,
              model_provider_override: None,
@@ -4249,7 +4876,7 @@
              history_support: ThreadHistorySupport::Paginated,
              thread_settings_update_supported: true,
              cloud_turn_settings: Default::default(),
-@@ -834,6 +852,7 @@
+@@ -834,6 +851,7 @@
          view.cloud_layout_slots = Arc::clone(&self.cloud_layout_slots);
          view.remote_cwd_override = self.remote_cwd_override.clone();
          view.model_provider_override = self.model_provider_override.clone();
@@ -4257,7 +4884,7 @@
          view.history_support = self.history_support;
          view.thread_settings_update_supported = self.thread_settings_update_supported;
          view.default_model = self.default_model.clone();
-@@ -1049,12 +1068,7 @@
+@@ -1049,12 +1067,7 @@
              && !config.model_provider.requires_openai_auth
              && crate::daemon_startup::is_builtin_oss_provider(&config.model_provider_id)
          {
@@ -4271,7 +4898,7 @@
          }
          self.read_account().await
      }
-@@ -1287,7 +1301,7 @@
+@@ -1287,7 +1300,7 @@
      /// (to check auth mode without the overhead of a full bootstrap).
      pub(crate) async fn read_account(&mut self) -> Result<GetAccountResponse> {
          let account_request_id = self.next_request_id();
@@ -4280,7 +4907,7 @@
              .request_typed(ClientRequest::GetAccount {
                  request_id: account_request_id,
                  params: GetAccountParams {
-@@ -1295,7 +1309,11 @@
+@@ -1295,7 +1308,11 @@
                  },
              })
              .await
@@ -4293,10 +4920,33 @@
      }
 
      pub(crate) async fn next_event(&mut self) -> Option<AppServerSessionEvent> {
-@@ -4329,6 +4347,26 @@
+@@ -2694,19 +2711,6 @@
+             .wrap_err("thread/goal/clear failed in TUI")
      }
 
-     #[test]
+-    pub(crate) async fn logout_account(&mut self) -> Result<()> {
+-        let request_id = self.next_request_id();
+-        let _: LogoutAccountResponse = self
+-            .request_handle
+-            .request_typed(ClientRequest::LogoutAccount {
+-                request_id,
+-                params: None,
+-            })
+-            .await
+-            .wrap_err("account/logout failed in TUI")?;
+-        Ok(())
+-    }
+-
+     pub(crate) fn thread_unsubscribe(
+         &mut self,
+         thread_id: ThreadId,
+@@ -4326,6 +4330,26 @@
+                 .collect::<Vec<_>>(),
+             vec![Some("codex"), Some("other")]
+         );
++    }
++
++    #[test]
 +    fn recovery_requires_the_account_read_login_failure_marker() {
 +        for (method, reason, expected) in [
 +            ("account/read", Some("chatgptLoginExpired"), true),
@@ -4314,15 +4964,20 @@
 +            });
 +            assert_eq!(expired_login(&err), expected);
 +        }
-+    }
-+
-+    #[test]
-     fn thread_settings_update_compat_detects_unsupported_errors() {
-         let cases = [
-             (JSONRPC_METHOD_NOT_FOUND, "method not found", true),
+     }
+
+     #[test]
 --- a/codex-rs/tui/src/lib.rs
 +++ b/codex-rs/tui/src/lib.rs
-@@ -111,6 +111,7 @@
+@@ -30,6 +30,7 @@
+ pub use app::DisconnectInfo;
+ pub use app::ExitReason;
+ pub use app::ResumableThread;
++pub use app::standalone_logout::run_standalone_logout;
+ use app_server_session::AppServerSession;
+ use app_server_session::ThreadParamsMode;
+ use codex_app_server_client::AppServerClient;
+@@ -111,6 +112,7 @@
  mod additional_dirs;
  mod analytics;
  mod app;
@@ -4330,7 +4985,7 @@
  mod app_backtrack;
  mod app_command;
  mod app_event;
-@@ -1460,6 +1461,26 @@
+@@ -1460,6 +1462,26 @@
      clear_inline_loading(&mut tui);
      let (login_status, mut startup_account) = match login_status {
          Ok(Ok((login_status, account))) => (login_status, Some(account)),
@@ -4590,3 +5245,598 @@
 +        }
 +    }
 +}
+--- a/codex-rs/cli/src/login.rs
++++ b/codex-rs/cli/src/login.rs
+@@ -11,8 +11,6 @@
+ use codex_cloud_config::config_server_device_code_message;
+ use codex_config::types::AuthCredentialsStoreMode;
+ use codex_core::config::Config;
+-use codex_core::config::edit::ConfigEdit;
+-use codex_core::config::edit::ConfigEditsBuilder;
+ use codex_login::AuthKeyringBackendKind;
+ use codex_login::AuthManager;
+ use codex_login::AuthRouteConfig;
+@@ -659,91 +657,14 @@
+     lines.join("\n")
+ }
+
+-async fn logout_config_server(
+-    config: &Config,
+-    loader_overrides: &codex_config::LoaderOverrides,
+-) -> std::io::Result<bool> {
+-    let network = codex_app_server::in_process::EmbeddedNetworkPolicy::load(loader_overrides).await;
+-    match codex_cloud_config::managed_config_auth_manager(
+-        network.bind_bootstrap_auth(config.auth_config()),
+-        config.config_layer_stack.requirements_toml(),
+-    )
+-    .await?
+-    {
+-        Some((_, Some(manager))) => {
+-            let _attempt = manager.try_start_login()?;
+-            manager.logout().await
+-        }
+-        Some((_, None)) | None => Ok(false),
+-    }
+-}
+-
+ pub async fn run_logout(cli_config_overrides: CliConfigOverrides) -> ! {
+-    let config = load_config_or_exit(cli_config_overrides.clone()).await;
+-    let config_server_logout = if config
+-        .config_layer_stack
+-        .requirements_toml()
+-        .requires_remote_config()
+-    {
+-        logout_config_server(&config, &Default::default()).await
+-    } else {
+-        Ok(false)
+-    };
+-    if let Err(error) = &config_server_logout
+-        && error
+-            .get_ref()
+-            .and_then(|source| source.downcast_ref::<codex_login::OAuthSessionError>())
+-            == Some(&codex_login::OAuthSessionError::LoginInProgress)
+-    {
++    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
++        eprintln!("codex logout requires an interactive terminal on both stdin and stdout. No accounts were changed.");
++        std::process::exit(1);
++    }
++    if let Err(error) = Box::pin(codex_tui::run_standalone_logout(cli_config_overrides)).await {
+         eprintln!("Error logging out: {error}");
+         std::process::exit(1);
+-    }
+-
+-    let logged_out = match codex_app_server::logout_cli_account(&config, cli_config_overrides).await
+-    {
+-        Ok(outcome) => {
+-            if outcome.enterprise_cleanup_failed {
+-                eprintln!(
+-                    "Warning: failed to remove enterprise authorization; continuing account logout"
+-                );
+-            }
+-            outcome.logged_out
+-        }
+-        Err(err) => {
+-            eprintln!("Error logging out: {err}");
+-            std::process::exit(1);
+-        }
+-    };
+-
+-    let cleared_bedrock_config =
+-        if let Some(paths) = ConfigEditsBuilder::bedrock_provider_config_paths_to_clear(&config) {
+-            let edits = paths
+-                .into_iter()
+-                .map(|segments| ConfigEdit::ClearPath { segments });
+-            if let Err(err) = ConfigEditsBuilder::for_config(&config)
+-                .with_edits(edits)
+-                .apply()
+-                .await
+-            {
+-                eprintln!("Error clearing Amazon Bedrock configuration after logout: {err}");
+-                std::process::exit(1);
+-            }
+-            true
+-        } else {
+-            false
+-        };
+-
+-    let config_server_logged_out = match config_server_logout {
+-        Ok(removed) => removed,
+-        Err(error) => {
+-            eprintln!("Error logging out: {error}");
+-            std::process::exit(1);
+-        }
+-    };
+-    if logged_out || config_server_logged_out || cleared_bedrock_config {
+-        eprintln!("Successfully logged out");
+-    } else {
+-        eprintln!("Not logged in");
+     }
+     std::process::exit(0);
+ }
+@@ -805,21 +726,16 @@
+
+ #[cfg(test)]
+ mod tests {
+-    use codex_config::LoaderOverrides;
+     use codex_config::types::AuthCredentialsStoreMode;
+-    use codex_core::config::ConfigBuilder;
+     use codex_login::AuthKeyringBackendKind;
+     use codex_login::OAuthDeviceCodePrompt;
+     use codex_login::load_auth_dot_json;
+     use codex_login::login_with_api_key;
+     use pretty_assertions::assert_eq;
+-    use std::io::ErrorKind;
+-    use std::net::TcpListener;
+     use tempfile::tempdir;
+
+     use super::clear_existing_auth_before_login;
+     use super::config_server_device_code_message;
+-    use super::logout_config_server;
+     use super::safe_format_key;
+
+     #[test]
+@@ -835,92 +751,6 @@
+     }
+
+     #[tokio::test]
+-    async fn logout_config_server_rejects_an_in_progress_first_login() -> anyhow::Result<()> {
+-        let home = tempdir()?;
+-        let requirements_path = home.path().join("requirements.toml");
+-        std::fs::write(
+-            &requirements_path,
+-            r#"
+-[config_server]
+-base_url = "https://config.example.test"
+-[config_server.oauth]
+-authorization_url = "https://login.example.test/authorize"
+-token_url = "https://login.example.test/token"
+-client_id = "cli"
+-"#,
+-        )?;
+-        let overrides = LoaderOverrides {
+-            system_requirements_path: Some(requirements_path),
+-            ignore_project_config: true,
+-            ..LoaderOverrides::without_managed_config_for_tests()
+-        };
+-        let config = ConfigBuilder::default()
+-            .codex_home(home.path().to_path_buf())
+-            .loader_overrides(overrides.clone())
+-            .build()
+-            .await?;
+-        let network = codex_app_server::in_process::EmbeddedNetworkPolicy::load(&overrides).await;
+-        let (_, manager) = codex_cloud_config::managed_config_auth_manager(
+-            network.bind_bootstrap_auth(config.auth_config()),
+-            config.config_layer_stack.requirements_toml(),
+-        )
+-        .await?
+-        .expect("config server");
+-        let _attempt = manager.as_ref().unwrap().try_start_login()?;
+-
+-        let error = logout_config_server(&config, &overrides)
+-            .await
+-            .expect_err("first login still owns the grant reservation");
+-        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+-        Ok(())
+-    }
+-
+-    #[tokio::test]
+-    async fn logout_config_server_respects_local_network_policy() -> anyhow::Result<()> {
+-        let home = tempdir()?;
+-        let listener = TcpListener::bind("127.0.0.1:0")?;
+-        listener.set_nonblocking(true)?;
+-        let address = listener.local_addr()?;
+-        let requirements_path = home.path().join("requirements.toml");
+-        std::fs::write(
+-            &requirements_path,
+-            format!(
+-                r#"
+-[config_server]
+-base_url = "https://{address}"
+-
+-[application.network.domains]
+-"127.0.0.1" = "deny"
+-"#,
+-            ),
+-        )?;
+-        let overrides = LoaderOverrides {
+-            system_requirements_path: Some(requirements_path),
+-            ignore_project_config: true,
+-            ..LoaderOverrides::without_managed_config_for_tests()
+-        };
+-        let config = ConfigBuilder::default()
+-            .codex_home(home.path().to_path_buf())
+-            .loader_overrides(overrides.clone())
+-            .build()
+-            .await?;
+-
+-        let error = logout_config_server(&config, &overrides)
+-            .await
+-            .expect_err("logout discovery should fail for a denied destination");
+-        assert_eq!(error.to_string(), "OAuth discovery failed");
+-
+-        assert_eq!(
+-            listener
+-                .accept()
+-                .expect_err("logout discovery connected to a denied destination")
+-                .kind(),
+-            ErrorKind::WouldBlock
+-        );
+-        Ok(())
+-    }
+-
+-    #[tokio::test]
+     async fn clears_existing_auth_before_login() {
+         let codex_home = tempdir().expect("create temporary Codex home");
+         login_with_api_key(
+--- a/codex-rs/cli/tests/login.rs
++++ b/codex-rs/cli/tests/login.rs
+@@ -188,9 +188,9 @@
+     codex_command(codex_home.path())?
+         .arg("logout")
+         .assert()
+-        .success()
+-        .stderr(contains("Successfully logged out"));
+-    assert!(!codex_home.path().join("auth.json").exists());
++        .failure()
++        .stderr(contains("requires an interactive terminal on both stdin and stdout"));
++    assert_eq!(read_auth_json(codex_home.path())?["OPENAI_API_KEY"], "sk-test");
+
+     Ok(())
+ }
+@@ -259,7 +259,7 @@
+ }
+
+ #[test]
+-fn logout_clears_only_the_selected_bedrock_provider() -> Result<()> {
++fn noninteractive_logout_preserves_bedrock_credentials_and_configuration() -> Result<()> {
+     for (model_provider_id, managed_bedrock_auth, model) in [
+         ("amazon-bedrock", true, "openai.gpt-5.6-sol"),
+         ("amazon-bedrock-runtime", true, "global.openai.gpt-5.6-sol"),
+@@ -301,24 +301,9 @@
+                 AuthKeyringBackendKind::default(),
+             )?;
+         }
+-        let mut expected_config: toml::Value =
+-            toml::from_str(&std::fs::read_to_string(&config_path)?)?;
+-        if model_provider_id != "openai" {
+-            let expected_root = expected_config
+-                .as_table_mut()
+-                .expect("config should be a table");
+-            expected_root.remove("model_provider");
+-            expected_root.remove("model");
+-            expected_root["model_providers"][model_provider_id]
+-                .as_table_mut()
+-                .expect("selected Bedrock provider should be a table")
+-                .remove("aws");
+-        }
+-        let expected_message = if managed_bedrock_auth || model_provider_id != "openai" {
+-            "Successfully logged out"
+-        } else {
+-            "Not logged in"
+-        };
++        let expected_config = std::fs::read(&config_path)?;
++        let auth_path = codex_home.path().join("auth.json");
++        let expected_auth = std::fs::read(&auth_path).ok();
+
+         codex_command(codex_home.path())?
+             .env_remove(CODEX_ACCESS_TOKEN_ENV_VAR)
+@@ -326,20 +311,18 @@
+             .env("AWS_SECRET_ACCESS_KEY", "environment-secret-access-key")
+             .args(["logout"])
+             .assert()
+-            .success()
+-            .stderr(contains(expected_message));
+-
+-        assert!(!codex_home.path().join("auth.json").exists());
+-        let actual_config: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path)?)?;
+-        assert_eq!(actual_config, expected_config);
++            .failure()
++            .stderr(contains("requires an interactive terminal"));
++
++        assert_eq!(std::fs::read(&auth_path).ok(), expected_auth);
++        assert_eq!(std::fs::read(&config_path)?, expected_config);
+     }
+
+     Ok(())
+ }
+
+ #[tokio::test]
+-async fn logout_attempts_enterprise_cleanup_for_personal_tokens_and_agent_identities() -> Result<()>
+-{
++async fn noninteractive_logout_preserves_personal_tokens_and_agent_identities() -> Result<()> {
+     let server = MockServer::start().await;
+     Mock::given(path("/v1/user-auth-credential/whoami"))
+         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+@@ -366,8 +349,6 @@
+ client_id = "enterprise-client""#
+         ),
+     )?;
+-    // Force a lock error so the warning proves cleanup ran without using the real keyring.
+-    std::fs::write(home.path().join("mcp-oauth-locks"), "not a directory")?;
+     let auth_path = home.path().join("auth.json");
+     for auth in [
+         json!({"personal_access_token": "at-synthetic-logout"}),
+@@ -387,35 +368,26 @@
+             .env_remove(CODEX_ACCESS_TOKEN_ENV_VAR)
+             .arg("logout")
+             .assert()
+-            .success()
+-            .stderr(contains("continuing account logout"));
+-        assert!(!auth_path.exists());
++            .failure()
++            .stderr(contains("requires an interactive terminal"));
++        assert_eq!(read_auth_json(home.path())?, auth);
+     }
+     Ok(())
+ }
+
+ #[tokio::test]
+-async fn logout_survives_enterprise_cleanup_failure_with_xaa_disabled() -> Result<()> {
++async fn noninteractive_logout_preserves_active_and_inactive_enterprise_logins() -> Result<()> {
+     let server = MockServer::start().await;
+     Mock::given(path("/backend-api/wham/config/bundle"))
+         .and(header("chatgpt-account-id", "inactive"))
+-        .respond_with(
+-            ResponseTemplate::new(200).set_body_json(
+-                codex_config::test_support::CloudConfigBundleFixture::enterprise_config(
+-                    r#"[mcp_enterprise_managed_auth.idp]
+-issuer = "https://inactive-idp.example"
+-client_id = "inactive-client""#,
+-                )
+-                .into_bundle(),
+-            ),
+-        )
+-        .expect(1)
++        .respond_with(ResponseTemplate::new(200))
++        .expect(0)
+         .mount(&server)
+         .await;
+     Mock::given(method("POST"))
+         .and(path("/oauth/revoke"))
+         .respond_with(ResponseTemplate::new(200))
+-        .expect(2)
++        .expect(0)
+         .mount(&server)
+         .await;
+     let home = TempDir::new()?;
+@@ -444,7 +416,6 @@
+             .chatgpt_user_id("user"),
+         AuthCredentialsStoreMode::File,
+     )?;
+-    // CLI logout must discover the inactive account's policy even without a desktop gate.
+     let mut active = read_auth_json(home.path())?;
+     active["other_sessions"] = json!([inactive]);
+     std::fs::write(&auth_path, serde_json::to_vec(&active)?)?;
+@@ -470,7 +441,6 @@
+             .stderr(contains("failed to delete enterprise authorization"));
+         assert!(home.path().join("auth.json").exists());
+     }
+-    // Only the inactive login has enterprise authorization during the full logout.
+     std::fs::write(
+         home.path().join("config.toml"),
+         format!(
+@@ -491,10 +461,9 @@
+         .env_remove(CODEX_ACCESS_TOKEN_ENV_VAR)
+         .args(["logout"])
+         .assert()
+-        .success()
+-        .stderr(contains("continuing account logout"))
+-        .stderr(contains("Successfully logged out"));
+-    assert!(!home.path().join("auth.json").exists());
++        .failure()
++        .stderr(contains("requires an interactive terminal"));
++    assert_eq!(read_auth_json(home.path())?, active);
+     Ok(())
+ }
+
+--- a/codex-rs/login/src/auth/revoke.rs
++++ b/codex-rs/login/src/auth/revoke.rs
+@@ -55,14 +55,15 @@
+ pub(super) async fn revoke_auth_tokens(
+     auth_dot_json: Option<&AuthDotJson>,
+     auth_route_config: &AuthRouteConfig,
+-) -> Result<(), std::io::Error> {
++) -> Result<bool, std::io::Error> {
+     let Some((token, kind)) = auth_dot_json.and_then(revocable_token) else {
+-        return Ok(());
++        return Ok(false);
+     };
+
+     let endpoint = revoke_token_endpoint();
+     let client = create_default_auth_client(&endpoint, auth_route_config)?;
+-    revoke_oauth_token(&client, endpoint.as_str(), token, kind, REVOKE_HTTP_TIMEOUT).await
++    revoke_oauth_token(&client, endpoint.as_str(), token, kind, REVOKE_HTTP_TIMEOUT).await?;
++    Ok(true)
+ }
+
+ /// Collect only distinct OAuth grants for the credentials removed during full logout.
+@@ -76,6 +77,10 @@
+     {
+         grants.push(auth.clone());
+     }
++}
++
++pub(super) fn same_logout_grant(a: &AuthDotJson, b: &AuthDotJson) -> bool {
++    revocable_token(a).is_some_and(|token| revocable_token(b) == Some(token))
+ }
+
+ fn revocable_token(auth_dot_json: &AuthDotJson) -> Option<(&str, RevokeTokenKind)> {
+--- a/codex-rs/login/tests/suite/logout.rs
++++ b/codex-rs/login/tests/suite/logout.rs
+@@ -244,6 +244,72 @@
+     Ok(())
+ }
+
++#[serial_test::serial(auth_env)]
++#[tokio::test]
++async fn targeted_logout_matches_workspace_and_reports_revocation() -> Result<()> {
++    skip_if_no_network!(Ok(()));
++    let server = MockServer::start().await;
++    let _env_guard = EnvGuard::set(
++        REVOKE_TOKEN_URL_OVERRIDE_ENV_VAR,
++        format!("{}/oauth/revoke", server.uri()),
++    );
++    let saved = |id: &str| -> Result<Value> {
++        let mut login = serde_json::to_value(chatgpt_auth_with_refresh_token(id))?;
++        let claims = json!({"https://api.openai.com/auth": {"chatgpt_user_id": id}});
++        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
++        login["tokens"]["id_token"] = json!(format!("e30.{payload}.sig"));
++        login["tokens"]["login_owner_id"] = json!(id);
++        Ok(login)
++    };
++    let home = TempDir::new()?;
++    let mut active = saved("active")?;
++    let mut shared = saved("shared")?;
++    shared["tokens"]["refresh_token"] = json!("active");
++    active["other_sessions"] = json!([saved("local")?, saved("success")?, saved("failure")?, shared]);
++    std::fs::write(home.path().join("auth.json"), serde_json::to_vec(&active)?)?;
++    let manager = AuthManager::new(
++        home.path().to_path_buf(),
++        false,
++        AuthCredentialsStoreMode::File,
++        None,
++        None,
++        AuthKeyringBackendKind::default(),
++        codex_login::test_support::transport_default_auth_route_config(),
++    )
++    .await;
++    manager.saved_account_policy().set_enabled(true);
++    let workspace = Some("account-id");
++    assert!(manager.saved_auth_for_logout("local", None).await.is_err());
++    let current = manager.saved_auth_for_logout("active", workspace).await?;
++    assert!(manager.logout_saved_account(&current, true, true).await.is_err());
++    assert!(manager.logout_saved_account(&current, false, true).await.is_err());
++    for (id, status) in [("local", 200), ("success", 200), ("failure", 503)] {
++        let local = id == "local";
++        Mock::given(method("POST"))
++            .and(path("/oauth/revoke"))
++            .and(body_json(json!({
++                "token": id, "token_type_hint": "refresh_token", "client_id": CLIENT_ID
++            })))
++            .respond_with(ResponseTemplate::new(status))
++            .expect(if local { 0 } else { 1 })
++            .mount(&server)
++            .await;
++        let target = manager.saved_auth_for_logout(id, workspace).await?;
++        let confirmed = manager.logout_saved_account(&target, false, local).await?;
++        assert_eq!(confirmed, id == "success");
++        assert!(manager.saved_auth_for_logout(id, workspace).await.is_err());
++        assert_eq!(manager.saved_accounts()?[0].id, "active");
++    }
++    let shared = manager.saved_auth_for_logout("shared", workspace).await?;
++    assert!(!manager.logout_saved_account(&shared, false, false).await?);
++    assert_eq!(server.received_requests().await.context("missing requests")?.len(), 2);
++    assert_eq!(manager.saved_accounts()?.len(), 1);
++    assert!(!manager.logout_saved_account(&current, true, true).await?);
++    assert!(manager.auth_cached().is_none());
++    assert!(!home.path().join("auth.json").exists());
++    Ok(())
++}
++
+ fn chatgpt_auth() -> AuthDotJson {
+     chatgpt_auth_with_refresh_token(REFRESH_TOKEN)
+ }
+--- /dev/null
++++ b/codex-rs/tui/src/app/standalone_logout.rs
+@@ -0,0 +1,73 @@
++//! A local, account-only command. No onboarding, thread creation or session resumption.
++use crate::TerminalRestoreGuard;
++use crate::app::account_menu::standalone_logout;
++use crate::app_server_session::AppServerSession;
++use crate::app_server_session::ThreadParamsMode;
++use crate::backend_id::BackendId;
++use crate::legacy_core::config::Config;
++use crate::provider_guard;
++use crate::tui;
++use codex_app_server_client::AppServerClient;
++use codex_app_server_client::EmbeddedNetworkPolicy;
++use codex_arg0::Arg0DispatchPaths;
++use codex_config::CloudConfigBundleLoader;
++use codex_config::LoaderOverrides;
++use codex_exec_server::EnvironmentManager;
++use codex_utils_cli::CliConfigOverrides;
++use color_eyre::eyre::Result;
++use color_eyre::eyre::bail;
++use color_eyre::eyre::eyre;
++use std::sync::Arc;
++
++pub async fn run_standalone_logout(overrides: CliConfigOverrides) -> Result<()> {
++    let cli = overrides.parse_overrides().map_err(|err| eyre!("{err}"))?;
++    let config = Config::load_with_cli_overrides(cli.clone()).await?;
++    config.auth_config().validate()?;
++    if let Some(message) = provider_guard::route(&config).await.blocked() {
++        bail!("{message}");
++    }
++
++    let loader = LoaderOverrides::default();
++    let policy = EmbeddedNetworkPolicy::load(&loader).await;
++    let client = Box::pin(crate::start_embedded_app_server(
++        Arg0DispatchPaths::default(),
++        config.clone(),
++        cli,
++        loader,
++        /*strict_config*/ false,
++        CloudConfigBundleLoader::default(),
++        codex_feedback::CodexFeedback::new(),
++        /*log_db*/ None,
++        /*state_db*/ None,
++        Arc::new(EnvironmentManager::without_environments(
++            policy.bind(config.http_client_factory()),
++        )),
++        policy,
++    ))
++    .await?;
++    let mut server = AppServerSession::new(
++        BackendId::new(),
++        AppServerClient::InProcess(client),
++        ThreadParamsMode::Embedded,
++    )
++    .with_local_codex_home(&config.codex_home);
++
++    let result = async {
++        let terminal = tui::init()?;
++        let mut guard = TerminalRestoreGuard::new();
++        let mut tui = tui::Tui::new(
++            terminal.terminal,
++            terminal.enhanced_keys_supported,
++            terminal.stderr_guard,
++        );
++        guard.events = Some(tui.event_broker.clone());
++        let result = Box::pin(standalone_logout(&mut tui, &mut server, &config)).await;
++        guard.restore()?;
++        result
++    }
++    .await;
++    let shutdown = server.shutdown().await;
++    result?;
++    shutdown?;
++    Ok(())
++}
+--- a/codex-rs/tui/src/app/test_support.rs
++++ b/codex-rs/tui/src/app/test_support.rs
+@@ -243,6 +243,7 @@
+         pending_managed_worktree_transition: None,
+         pending_managed_worktree_attach: None,
+         startup_protected_input_boundary: false,
++        account_picker: None,
+         startup_pending_protected_request: false,
+         account_email_request_id: None,
+         rate_limit_hard_stop_generation: 0,
+--- a/codex-rs/tui/src/app/tests.rs
++++ b/codex-rs/tui/src/app/tests.rs
+@@ -9241,6 +9241,7 @@
+         pending_managed_worktree_transition: None,
+         pending_managed_worktree_attach: None,
+         startup_protected_input_boundary: false,
++        account_picker: None,
+         startup_pending_protected_request: false,
+         account_email_request_id: None,
+         rate_limit_hard_stop_generation: 0,
+@@ -9354,6 +9355,7 @@
+             pending_managed_worktree_transition: None,
+             pending_managed_worktree_attach: None,
+             startup_protected_input_boundary: false,
++            account_picker: None,
+             startup_pending_protected_request: false,
+             account_email_request_id: None,
+             rate_limit_hard_stop_generation: 0,

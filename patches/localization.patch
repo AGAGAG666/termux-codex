@@ -113,19 +113,19 @@
              cli.subcommand,
 --- a/codex-rs/tui/src/app/account_menu/picker.rs
 +++ b/codex-rs/tui/src/app/account_menu/picker.rs
-@@ -87,7 +87,7 @@
-     fn new(sessions: Vec<AccountSession>) -> Self {
-         let rows = sessions.into_iter().enumerate().map(|(index, account)| {
-             let label = account.email.as_ref().or(account.display_name.as_ref())
--                .cloned().unwrap_or_else(|| format!("Account {}", index + 1));
-+                .cloned().unwrap_or_else(|| crate::localization::render("Account {}", &[&(index + 1)]));
-             Row { account, label, usage: None, loading: true }
-         }).collect();
-         let mut page = Self {
-@@ -344,8 +344,9 @@
-         _ => Color::Red,
+@@ -136,7 +136,7 @@
+                     .as_ref()
+                     .or(account.display_name.as_ref())
+                     .cloned()
+-                    .unwrap_or_else(|| format!("Account {}", index + 1));
++                    .unwrap_or_else(|| crate::localization::render("Account {}", &[&(index + 1)]));
+                 Row {
+                     account,
+                     label,
+@@ -785,8 +785,9 @@
+     } else {
+         format!("{left}%")
      };
-     let percent = if below_one { "<1%".into() } else { format!("{left}%") };
 +    let label = crate::localization::tr(&label);
      let mut line = Line::from(vec![
 -        Span::raw(format!("    {label:<7} ")),
@@ -133,16 +133,19 @@
          Span::styled(format!("{percent:>4}"), color),
      ]);
      let Some(time) = reset.and_then(|ts| DateTime::from_timestamp(ts, 0)) else {
-@@ -443,7 +444,7 @@
+@@ -907,10 +908,7 @@
              SpendControlUnit::Credit => "credits",
              SpendControlUnit::Usd => "USD",
          };
--        lines.push(Line::from(format!("    Monthly {}/{} {unit}", cap.used, cap.limit)));
+-        lines.push(Line::from(format!(
+-            "    Monthly {}/{} {unit}",
+-            cap.used, cap.limit
+-        )));
 +        lines.push(Line::from(crate::localization::render("    Monthly {}/{} {unit}", &[&cap.used, &cap.limit, &unit])));
          if cap.limit != "unlimited" {
              lines.push(quota_line(
-                 "left".into(), cap.remaining_percent,
-@@ -459,7 +460,7 @@
+                 "left".into(),
+@@ -933,7 +931,7 @@
              (_, _, true) => "Available",
              _ => return,
          };
@@ -151,7 +154,7 @@
      }
  }
 
-@@ -489,7 +490,7 @@
+@@ -1032,7 +1030,7 @@
              if offset > 1 {
                  draw(y + 1, &Line::from("Login expired").red());
              }
@@ -160,7 +163,7 @@
                  let line = if (i == 1) == sign_out {
                      Line::from(format!("› {choice}")).style(selection_style())
                  } else {
-@@ -509,8 +510,8 @@
+@@ -1055,8 +1053,8 @@
          let header = usize::from(height >= 4) + usize::from(height >= 6);
          let footer = usize::from(height >= 5) + usize::from(height >= 7);
          if header > 0 {
@@ -170,63 +173,40 @@
 +            let hint = crate::localization::tr("    Left · Resets");
              let mut heading = Line::from(Span::raw(title).bold());
              if heading.width() + display_width(hint) <= width {
-                 heading.spans.push(Span::styled(hint, secondary_text_style()));
-@@ -557,10 +558,11 @@
-         let hints = match (self.searching, width) {
-             (true, _) => ["↑↓ move · Enter select", "Esc clear search"],
-             (_, 38..) => ["↑↓ move · Enter select · Esc close", "R refresh · A add · D remove"],
+                 heading
+@@ -1137,7 +1135,7 @@
+             for (i, hint) in [action, more].iter().take(footer).enumerate() {
+                 draw(
+                     height - footer + i,
+-                    &Line::from(*hint).style(secondary_text_style()),
++                    &Line::from(crate::localization::tr(hint)).style(secondary_text_style()),
+                 );
+             }
+             return;
+@@ -1157,7 +1155,7 @@
+             for (i, hint) in [first, second].iter().take(footer).enumerate() {
+                 draw(
+                     height - footer + i,
+-                    &Line::from(*hint).style(secondary_text_style()),
++                    &Line::from(crate::localization::tr(hint)).style(secondary_text_style()),
+                 );
+             }
+             return;
+@@ -1168,12 +1166,13 @@
+                 "↑↓ move · Enter select · Esc close",
+                 "R refresh · A add · D remove",
+             ],
 +            _ if width < 18 && crate::localization::is_chinese() => ["↑↓ Enter Esc", "R A D"],
              _ => ["↑↓ Enter Esc", "R refresh A add D remove"],
          };
          for (i, hint) in hints.iter().take(footer).enumerate() {
--            draw(height - footer + i, &Line::from(*hint).style(secondary_text_style()));
-+            draw(height - footer + i, &Line::from(crate::localization::tr(hint)).style(secondary_text_style()));
+             draw(
+                 height - footer + i,
+-                &Line::from(*hint).style(secondary_text_style()),
++                &Line::from(crate::localization::tr(hint)).style(secondary_text_style()),
+             );
          }
      }
- }
---- a/codex-rs/tui/src/app/account_menu.rs
-+++ b/codex-rs/tui/src/app/account_menu.rs
-@@ -75,11 +75,11 @@
-                         "Last account. Codex will close. Local history will be kept.".into()
-                     }
-                     AfterLogout::Switch { label, .. } => {
--                        format!("Switch to {label} and reopen Codex.")
-+                        crate::localization::render("Switch to {label} and reopen Codex.", &[&label])
-                     }
-                 };
-                 self.chat_widget.show_selection_view(SelectionViewParams {
--                    title: Some(format!("Sign out of {label}?")),
-+                    title: Some(crate::localization::render("Sign out of {label}?", &[&label])),
-                     subtitle: Some(subtitle),
-                     items: vec![
-                         SelectionItem {
-@@ -162,7 +162,7 @@
-             }
-             AccountAction::ConfirmRemoval { session, label } => {
-                 self.chat_widget.show_selection_view(SelectionViewParams {
--                    title: Some(format!("Remove {label} from this device?")),
-+                    title: Some(crate::localization::render("Remove {label} from this device?", &[&label])),
-                     subtitle: Some("Local conversation history will be kept.".into()),
-                     items: vec![
-                         SelectionItem {
-@@ -225,7 +225,7 @@
-                     {
-                         bail!("Account list changed. Reopen /logout.");
-                     }
--                    format!("After signing out of {label}, switch to")
-+                    crate::localization::render("After signing out of {label}, switch to", &[&label])
-                 }
-                 None => "Sign out of which account?".into(),
-             };
-@@ -283,7 +283,7 @@
-             let name = account
-                 .email
-                 .or(account.display_name)
--                .unwrap_or_else(|| format!("Account {}", i + 1));
-+                .unwrap_or_else(|| crate::localization::render("Account {}", &[&(i + 1)]));
-             let label = name.clone();
-             let session = account.session_id;
-             let active = account.is_active;
 --- a/codex-rs/tui/src/app/agent_center/render.rs
 +++ b/codex-rs/tui/src/app/agent_center/render.rs
 @@ -127,13 +127,13 @@

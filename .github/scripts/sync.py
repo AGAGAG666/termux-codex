@@ -18,6 +18,7 @@ patch = b"".join(Path("patches", name).read_bytes() for name in (
     "composer-predictions.patch",
     "empty-session-end.patch",
     "account-switching.patch",
+    "android-voice.patch",
 ))
 recipe = Path("termux-packages/packages/codex/build.sh")
 localization = {
@@ -122,7 +123,13 @@ def prepare():
     for name, path in localization.items():
         shutil.copyfile(path, recipe.parent / name)
     # Keep Termux's own source patches, vendoring, build flags and package layout.
+    deps = re.search(r'^TERMUX_PKG_DEPENDS="([^"]*)"$', text, re.M)
+    if not deps or "libopus" in deps[1].split(", "):
+        sys.exit("Review Termux voice dependencies")
+    helper = "\t\ttarget/${CARGO_TARGET_NAME}/${_folder}/codex-code-mode-host"
     hooks = {
+        deps[0]: f'TERMUX_PKG_DEPENDS="{deps[1]}, libopus"',
+        helper: helper + " " + helper.strip().replace("codex-code-mode-host", "codex-voice-host"),
         "termux_step_pre_configure() {": """termux_step_pre_configure() {
     patch --batch --forward --fuzz=0 -p1 < "$TERMUX_PKG_BUILDER_DIR/codex-local.diff"
     export CARGO_NET_GIT_FETCH_WITH_CLI=true""",
@@ -150,7 +157,12 @@ def prepare():
         )
     fi""",
         "termux_step_make_install() {": '''termux_step_make_install() {
-    rm -f "$HOME/.cargo/localization/retry"''',
+    rm -f "$HOME/.cargo/localization/retry"
+    local profile=release
+    if [[ "$TERMUX_DEBUG_BUILD" == true ]]; then
+        profile=dev
+    fi
+    cargo rustc -p codex-voice-host --bin codex-voice-host --profile "$profile" --jobs 2 --target "$CARGO_TARGET_NAME" -- -C "link-arg=-Wl,-rpath,$TERMUX_PREFIX/lib"''',
     }
     for anchor, replacement in hooks.items():
         if text.splitlines().count(anchor) != 1:
@@ -165,18 +177,27 @@ def build():
     command = ["./scripts/run-docker.sh", "./build-package.sh", "-a", "aarch64", "-I", "-j", "3"]
     state = Path(".cargo-cache/localization")
     retry = state / "retry"
+    scan = state / "scan.json"
+    report = Path("localization.json")
+    for path in (retry, scan, report):
+        path.unlink(missing_ok=True)
     result = subprocess.run([*command, "codex"], cwd="termux-packages")
-    if result.returncode and not retry.exists():
+    reason = retry.read_text().strip() if result.returncode and retry.is_file() else None
+    if result.returncode and reason not in ("patch_conflict", "scan_failed", "build_failed"):
         result.check_returncode()
-    reason = retry.read_text().strip() if result.returncode else None
-    data = (dict(unmatched=[], invalid=[]) if reason in ("patch_conflict", "scan_failed")
-            else json.loads((state / "scan.json").read_text()))
+    data = dict(unmatched=[], invalid=[])
+    if reason not in ("patch_conflict", "scan_failed"):
+        data = json.loads(scan.read_text())
+        if data.get("status") != "bilingual" or not all(
+            isinstance(data.get(key), list) for key in ("unmatched", "invalid")
+        ):
+            sys.exit("Invalid localization scan report")
     if reason:
-        print(f"::warning::Localization {reason}. Rebuilding with the four feature patches only.", flush=True)
+        print(f"::warning::Localization {reason}. Rebuilding with the feature patches only.", flush=True)
         data.update(status="fallback", reason=reason)
         # A fresh Termux build clears the source, target and packaging directories before extraction.
         subprocess.run([*command, "-f", "codex"], cwd="termux-packages", check=True)
-    Path("localization.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    report.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     for key in ("unmatched", "invalid"):
         data[key] = len(data[key])
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
