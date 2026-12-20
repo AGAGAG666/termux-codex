@@ -5,7 +5,7 @@
 ## 安装
 
 ```bash
-curl -fsSL https://mcag.top | bash
+curl -fsSL https://mcag.top/codex | bash
 ```
 
 ## 已实现
@@ -26,7 +26,7 @@ curl -fsSL https://mcag.top | bash
 ## Installation
 
 ```bash
-curl -fsSL https://mcag.top | bash
+curl -fsSL https://mcag.top/codex | bash
 ```
 
 ## Implemented
