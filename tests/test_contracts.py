@@ -35,10 +35,10 @@ class Distribution(unittest.TestCase):
         workflows = self.root / ".github/workflows"
         workflows.mkdir()
         shutil.copy(ROOT / ".github/workflows/termux.yml", workflows)
-        # The fake release API and download sentinel prevent all network use.
+        # The fake release API and local archive prevent all network use.
         for name, cmd in {
             "gh": 'case "$2" in *latest) echo "$RELEASE" ;; *) echo "$RECIPE" ;; esac',
-            "curl": "touch download; exit 99",
+            "curl": "cp fixture.tar.gz codex.tar.gz",
         }.items():
             path = self.root / name
             path.write_text(f"#!{shutil.which('bash')}\n{cmd}\n")
@@ -58,12 +58,39 @@ class Distribution(unittest.TestCase):
             self.run_script("sync", "plan", success=False)
         self.env["RELEASE"] = json.dumps(dict(tag_name="rust-v1.2.3", prerelease=False))
         self.run_script("sync", "plan")
-        self.assertFalse((self.root / "download").exists())
         self.assertFalse(self.output.exists())
-        with (self.root / "patches/local-history.patch").open("ab") as patch:
-            patch.write(b"\n")
-        self.run_script("sync", "plan", success=False)
-        self.assertTrue((self.root / "download").exists())
+        self.env["RECIPE"] = json.dumps([{"sha": "c" * 40}])
+        for name in files[2:]:
+            with (self.root / name).open("a") as f:
+                f.write("\n")
+        self.run_script("sync", "plan")
+        self.assertFalse(self.output.exists())
+
+        with tarfile.open(self.root / "fixture.tar.gz", "w:gz") as archive:
+            lock = b'[[package]]\nname = "v8"\n'
+            for version in ("1.2.3", "1.2.4"):
+                item = tarfile.TarInfo(f"codex-rust-v{version}/codex-rs/Cargo.lock")
+                item.size = len(lock)
+                archive.addfile(item, io.BytesIO(lock))
+        for event, version, path, publish in [
+            ("workflow_dispatch", "1.2.3", None, "false"),
+            ("schedule", "1.2.4", None, "true"),
+            ("push", "1.2.3", "patches/local-history.patch", "true"),
+            ("schedule", "1.2.3", "locales/zh-CN.json", "true"),
+            ("push", "1.2.3", "patches/localization.patch", "true"),
+        ]:
+            with self.subTest(event=event, version=version, path=path):
+                self.env.update(GITHUB_EVENT_NAME=event, RELEASE=json.dumps(
+                    dict(tag_name="rust-v" + version, prerelease=False)))
+                if path:
+                    (self.root / path).write_bytes(b"changed")
+                self.run_script("sync", "plan")
+                fields = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
+                self.assertEqual(fields["publish"], publish)
+                self.assertEqual(json.loads(fields["candidate"])["termux"], "c" * 40)
+                self.output.unlink()
+                if path:
+                    shutil.copyfile(ROOT / path, self.root / path)
 
     def test_snapshot(self):
         old = self.root / "upstream/codex-rust-v1.2.3"

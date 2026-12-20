@@ -6,9 +6,6 @@ on:
   push:
     branches: [main]
     paths:
-      - .github/workflows/termux.yml
-      - .github/scripts/sync.py
-      - .github/scripts/localize.py
       - locales/zh-CN.json
       - patches/localization.patch
       - patches/local-history.patch
@@ -30,6 +27,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       revision: ${{ steps.source.outputs.commit }}
+      publish: ${{ steps.plan.outputs.publish }}
       candidate: ${{ steps.plan.outputs.candidate }}
       termux: ${{ steps.plan.outputs.termux }}
       lock: ${{ steps.plan.outputs.lock }}
@@ -189,6 +187,7 @@ jobs:
 
   localization-issue:
     needs: [plan, build]
+    if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     continue-on-error: true
     permissions:
@@ -210,6 +209,7 @@ jobs:
 
   publish:
     needs: [plan, build]
+    if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write

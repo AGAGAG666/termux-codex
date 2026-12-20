@@ -38,10 +38,7 @@ def plan():
     if latest["prerelease"] or not re.fullmatch(r"rust-v\d+\.\d+\.\d+", tag):
         sys.exit(f"Unexpected stable release: {tag}")
     version = tag.removeprefix("rust-v")
-    termux = api("termux/termux-packages/commits?path=packages/codex&per_page=1")[0]["sha"]
-    if not re.fullmatch("[0-9a-f]{40}", termux):
-        sys.exit("Invalid Termux revision")
-    inputs = dict(codex=version, termux=termux, patch_sha256=hashlib.sha256(patch).hexdigest())
+    inputs = dict(codex=version, patch_sha256=hashlib.sha256(patch).hexdigest())
     inputs["build_inputs"] = {
         str(path): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in (*localization.values(), Path(".github/scripts/sync.py"), Path(".github/workflows/termux.yml"))
@@ -50,18 +47,28 @@ def plan():
     previous = json.loads(record.read_text()) if record.exists() else {}
     if previous and tuple(map(int, version.split("."))) < tuple(map(int, previous["codex"].split("."))):
         sys.exit("Refusing a Codex downgrade")
-    if all(previous.get(k) == v for k, v in inputs.items()) and os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch":
-        print("Both upstreams and all build inputs are unchanged.")
+    publish = (
+        version != previous.get("codex")
+        or inputs["patch_sha256"] != previous.get("patch_sha256")
+        or any(previous["build_inputs"].get(path) != inputs["build_inputs"][path]
+               for path in ("patches/localization.patch", "locales/zh-CN.json"))
+    )
+    if not publish and os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch":
+        print("Codex, feature patches and translations are unchanged.")
         return
+    termux = api("termux/termux-packages/commits?path=packages/codex&per_page=1")[0]["sha"]
+    if not re.fullmatch("[0-9a-f]{40}", termux):
+        sys.exit("Invalid Termux revision")
     serial = previous.get("serial", 2) + 1
     source = f"https://codeload.github.com/openai/codex/tar.gz/refs/tags/{tag}"
     archive = Path("codex.tar.gz")
     subprocess.run(["curl", "-fsSL", "--retry", "2", source, "-o", archive], check=True)
     lock = subprocess.check_output(["tar", "xOf", archive, f"codex-{tag}/codex-rs/Cargo.lock"])
     v8 = next(p for p in tomllib.loads(lock.decode())["package"] if p["name"] == "v8")
-    candidate = dict(**inputs, serial=serial, source=source,
+    candidate = dict(**inputs, termux=termux, serial=serial, source=source,
                      sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        print("publish=" + str(publish).lower(), file=out)
         print("candidate=" + json.dumps(candidate), file=out)
         print("termux=" + termux, file=out)
         print("lock=" + hashlib.sha256(lock).hexdigest(), file=out)
