@@ -31,6 +31,6 @@ Status: implemented
 
 ## 升级验证
 
-在干净的目标版本源码根目录，按[上游同步与构建流程](../process/2026-12-16-termux-upstream-build.md)中的顺序拼接四份补丁，用 `patch --batch --forward --fuzz=0 -p1` 应用。0.179.0 上合并应用和逐份应用的 63 个文件内容一致，逆序撤销可还原原文件。此检查只覆盖补丁应用。
+在干净的目标版本源码根目录，按[构建流程](../process/2026-12-16-termux-upstream-build.md)和 [sync.py](../../../../.github/scripts/sync.py) 的 `patches` 顺序应用全部功能补丁，再应用独立汉化补丁。每份使用 `patch --batch --forward --fuzz=0 -p1`。补丁能应用只能证明上下文匹配，列表范围还要单独验证。
 
 用两个测试登录分别创建本地会话，切换后对照恢复列表、Agents 置顶和归档翻页。另查 Fork 和 Cloud 请求中的 `current_account_only`。在 0.179.0 源码中，[本地历史补丁](../../../../patches/local-history.patch)给 Cloud 置顶分页测试增加了账号筛选断言。测试名为 `cloud_pins_keep_all_pages_without_a_local_source_query`。

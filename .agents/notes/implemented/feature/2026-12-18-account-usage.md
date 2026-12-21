@@ -18,16 +18,19 @@ Status: implemented
 
 ## 重新登录与回滚
 
-网页登录和设备码登录都通过 `accountSession/addChatgpt` 指定目标。回调先核对用户和工作区，凭证暂存至提交。提交前检查登录尝试仍有效、任务空闲且原登录未被替换。登录成功后切换到新凭证并重启 TUI。
+网页登录和设备码登录都通过 `accountSession/addChatgpt` 指定重登目标。回调核对用户和工作区，凭证暂存至提交。提交前检查登录尝试仍有效、来源和目标登录未被替换。
 
-取消与提交可能同时发生。取消时若已取得登录请求 ID，界面等待该请求的完成通知，超时则提示核对账号。提交后若工作区验证失败，只有新登录仍与本次写入一致时才回滚，避免覆盖随后发生的登录或退出。
+- 重登当前账号时，服务暂停接收新回合，确认任务空闲后卸载线程。成功后重启 TUI。
+- 重登非当前账号时，只替换该条保存的凭证与工作区信息。当前账号和对话保持不变。
+
+取消与提交可能同时发生。取消时若已取得登录请求 ID，界面等待该请求的完成通知，超时则提示核对账号。重登当前账号后若工作区验证失败，只有新登录仍与本次写入一致时才回滚，避免覆盖随后发生的登录或退出。
 
 ## 启动时恢复登录
 
 对于支持保存多条登录的账号，服务端把刷新令牌过期、重复使用或撤销标为 `data.reason = "chatgptLoginExpired"`。后台检查已记录同一凭据的失败时，读取账号也保留这个标记。TUI 只在本地启动的 `account/read` 收到该标记时进入以下分支。
 
 - [官方服务商](2026-12-17-account-switching.md)使用嵌入式服务时，恢复页选中当前登录，等待用户按 Enter 重登、选择其他登录或按 A 添加。页面不自动查额度，R 只查询选中的其他登录。当前账号重登成功或切换成功后重启，Esc 关闭恢复页并退出。非嵌入式本地服务提示使用 `codex --no-daemon`。
-- 恢复页的 D 用于退出账号，须按 y 确认。还有其他登录时，须先手动切换才能退出当前账号。普通 `/account` 中的 D 仍只移除本地记录。
+- 恢复页按 `D` 进入[退出账号的两次确认流程](2026-12-17-account-switching.md)。退出当前登录且还有其他登录时，先选可用的接替账号。普通 `/account` 中的 `D` 只移除非当前登录的本地记录。
 - 能确认外部 HTTPS 地址和独立凭据时，TUI 提示一次并继续启动。仅配置本地代理或 `PROXY_MANAGED` 占位值不足以确认独立认证。服务商使用 `env_key` 或 `experimental_bearer_token` 时，其请求返回 401 不触发 ChatGPT 凭据轮换。
 
 ## Alternatives considered
@@ -44,4 +47,4 @@ Status: implemented
 
 `saved_usage_and_reauthentication_keep_logins_separate` 覆盖共用工作区、错误登录、取消和回滚。`selection_follows_the_login_and_refresh_only_queues_it_once` 检查重排后刷新目标及重复按键。端到端验证还需分别走网页登录和设备码登录，检查取消后原账号仍可用、成功后只有目标记录被替换。
 
-`recovery_requires_the_account_read_login_failure_marker` 检查同一错误码下不同方法及原因的分流。`recovery_selection_is_manual_and_sign_out_is_explicit` 检查恢复页的选择与退出确认。`require_external_endpoint_and_separate_credential` 检查独立凭据、代理占位值和地址限制。
+`recovery_requires_the_account_read_login_failure_marker` 检查同一错误码下不同方法及原因的分流。`recovery_and_local_remove_cannot_skip_confirmations` 检查恢复页与普通移除的区别，单按 `y` 不会确认。`require_external_endpoint_and_separate_credential` 检查独立凭据、代理占位值和地址限制。

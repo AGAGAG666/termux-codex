@@ -8,9 +8,13 @@ OpenAI 发布正式版和 Termux 更新 Android 构建配方的时间可能不�
 
 ## Decision
 
-[同步脚本](../../../../.github/scripts/sync.py)选择 Codex 正式版、Termux 的 `packages/codex` 对应提交和本地补丁合并后的 SHA-256。[工作流](../../../../.github/workflows/termux.yml)每六小时检查一次，同时记录语言补丁、词典、两个构建脚本和工作流的文件摘要。定时和推送触发时，全部输入未变才跳过。手动运行可强制重建。配方落后时沿用其 Android 构建步骤并替换源码版本与摘要，配方领先或同版摘要不符时停止。
+[工作流](../../../../.github/workflows/termux.yml)每六小时检查一次，也响应 `main` 上功能补丁、语言补丁和词典的推送。[同步脚本](../../../../.github/scripts/sync.py)只在 Codex 正式版、功能补丁合并摘要、语言补丁或词典变化时安排发布。仅有 Termux 配方、构建脚本或工作流变化时，等下次符合发布条件再带上，避免让用户为内部改动重复安装。
 
-补丁按[本地历史](../feature/2026-12-16-local-history.md)、[输入预测](../feature/2026-12-17-tab-prediction.md)、[空会话退出](../bug-fix/2026-12-17-empty-session-end.md)、[账号管理](../feature/2026-12-17-account-switching.md)的顺序应用。构建使用正式版源码包，仓库内的源码快照不能替代目标版本的补丁验证。
+手动选择 `normal` 可以在没有发布变化时重建并下载附件，版本记录和 Release 保持不变。`cold` 和 `voice` 固定上次记录的源码版本和配方提交，仅用于[缓存测速](2026-12-21-termux-rust-cache.md)，不上传安装包、不发布。
+
+常规构建取 Termux 最近修改 `packages/codex` 的提交。配方落后时沿用其 Android 构建步骤并替换源码版本与摘要，配方领先或同版摘要不符时停止。
+
+功能补丁按 [sync.py](../../../../.github/scripts/sync.py) 的 `patches` 顺序合并，依次为[本地历史](../feature/2026-12-16-local-history.md)、[输入预测](../feature/2026-12-17-tab-prediction.md)、[空会话退出](../bug-fix/2026-12-17-empty-session-end.md)、[账号管理](../feature/2026-12-17-account-switching.md)和 [Android 语音](../../../../patches/android-voice.patch)。构建使用正式版源码包，仓库快照只供查阅与测试。
 
 ## 源码快照与版本记录
 
@@ -28,25 +32,27 @@ OpenAI 发布正式版和 Termux 更新 Android 构建配方的时间可能不�
 
 ## 双语构建和英文回退
 
-[界面语言](../feature/2026-12-18-localization.md)使用独立补丁。四份功能补丁应用后，进入 Rust 编译阶段才应用语言补丁，复制内置词典并执行文案扫描。汉化阶段失败或带汉化的 Rust 编译失败时，重新解包并只应用四份功能补丁，重建一次。后者也失败时阻止发布。四份功能补丁冲突、安装或包校验失败均不触发汉化回退。
+[界面语言](../feature/2026-12-18-localization.md)使用独立补丁。功能补丁应用后，在 Rust 构建阶段应用语言补丁、复制词典并扫描文案。每轮先清理旧的回退标记和报告。只有本轮失败留下 `patch_conflict`、`scan_failed` 或 `build_failed` 标记才允许尝试一次仅含功能补丁的英文重建。`build_failed` 还要求本轮双语扫描报告有效。无标记、未知标记、安装或包校验失败均停止构建。
 
 容器只从配方目录读取补丁、词典和脚本。回退标记与扫描结果写入共享的 `.cargo-cache/localization`，构建前由容器试写、宿主机核对。该目录排除在 V8 和 Cargo 缓存之外，避免旧标记让下一轮跳过汉化。
 
 构建附件 localization-report 保存候选文案与异常条目。版本记录单独保存实际构建状态、回退原因和扫描计数。英文回退成功后仍记录完整输入摘要，避免每六小时重复编译同一组输入。build_failed 只说明带汉化的编译失败，不能证明具体原因。
 
-单独的任务维护由 GitHub Actions 创建的 Localization Tracker。根据公开源码扫描结果创建、更新、关闭或重开同一条 Issue，报告失败不阻塞发布。
+只有满足发布条件且构建成功时，独立任务才按扫描结果维护 Localization Tracker。报告失败不阻塞发布。
 
 ## 缓存和发布
 
-V8 的缓存键包含锁文件中的 V8 条目、Termux 配方目录和构建属性。容器先验证 Cargo 挂载目录可写，静态库与 Rust 绑定文件均非空才复用。Cargo 按锁文件摘要缓存依赖下载，允许恢复旧下载缓存，不缓存完整的 Rust 编译目录。
+V8 缓存键包含锁文件中的 V8 条目、Termux 配方目录和构建属性。静态库与 Rust 绑定文件均非空才复用。Cargo 下载缓存按锁文件摘要区分，允许恢复旧下载缓存。编译产物另存于 `.cargo-cache/termux-target`，按工具链和动态库隔离。复用条件和修改时间处理见 [Rust 编译缓存](2026-12-21-termux-rust-cache.md)。
 
 编译期间，提交上的 `Termux build progress` 检查每 30 秒更新一次，显示双语或英文回退状态、耗时和最近 12 条匹配的编译信息。只提取组件名、版本、错误码和已知阶段，完整输出留在 Actions。上报失败时停止更新，编译结果仍由构建命令决定。该检查仅覆盖编译，发布结果以工作流为准。
 
-构建检查包名、版本、架构、两个可执行文件的 ARM64 标识及 Android 链接器。发布任务重新计算安装包摘要并拉取远端 `main`。构建提交必须仍在分支历史中，且两端文件差异只允许涉及根目录的 `README.md`。在最新提交上写入 [upstream.json](../../../../upstream.json)，普通推送成功后再创建 Release。核对后若分支又前进，推送仍会拒绝覆盖新提交。
+构建检查包名、版本和架构，对 `codex`、`codex-code-mode-host`、`codex-voice-host` 三个可执行文件检查 AArch64、Android 链接器和动态依赖。语音程序还必须链接 `libopus.so`，带有 Termux 库搜索路径，安装包须声明 `libopus` 依赖。校验通过后生成 SHA-256。
+
+发布任务复算摘要并拉取远端 `main`。构建提交必须仍在分支历史中，两端差异只允许涉及根目录的 `README.md`。在最新提交上写入 [upstream.json](../../../../upstream.json)，普通推送成功后再创建 Release。若核对后分支又前进，推送仍会拒绝覆盖新提交。
 
 ## 发布说明
 
-[发布脚本](../../../../.github/scripts/release_notes.py)以最近公开的 Release 标签为起点。版本记录可能已推送而附件发布失败，直接以上一条提交为起点会漏掉这段变化。脚本比较两端记录的 Codex 版本、Termux 配方和汉化状态，只列出涉及实际变化的补丁、词典、安装脚本和构建文件的提交标题。维护者写提交标题时应说明用户能观察到的变化。若仅重编，说明中明确标出。
+[发布脚本](../../../../.github/scripts/release_notes.py)以最近公开的 Release 标签为起点，避免漏掉已推送版本记录但附件发布失败的改动。说明列出 Codex 版本变化、汉化回退或恢复，以及两端确有差异的功能补丁、语言补丁、词典和安装脚本对应的提交标题。相同标题只列一次。快照审计补丁、配方和内部构建文件不单列。提交标题应说明用户能观察到的变化。
 
 ## Alternatives considered
 
@@ -66,11 +72,11 @@ V8 的缓存键包含锁文件中的 V8 条目、Termux 配方目录和构建属
 
 ## 验证
 
-在具备 GitHub Actions 环境变量和发布标签的检出目录运行 `python3 .github/scripts/release_notes.py <上次标签> <本次发布提交>`。核对版本、配方和本地改动，传入相同标签可检查同版重编文案。
+在具备 GitHub Actions 环境变量和发布标签的检出目录运行 `python3 .github/scripts/release_notes.py <上次标签> <本次发布提交>`。核对上游版本、汉化状态与功能变化。传入相同标签时应只输出差异和构建记录链接。
 
 在仓库根目录运行 `python3 -B -m unittest discover -s tests`，检查同版跳过、摘要不符、补丁冲突和候选目录生成。上游改动导致审计补丁失效时，先核对受影响的文件，再更新补丁。需要回滚快照时，连同该次提交的版本记录一起还原，单独核对已发布的 Release 附件。
 
-先在目标版本对四份功能补丁、独立语言补丁依次用 `patch --batch --forward --fuzz=0 -p1` 试套。出现 `.rej` 时按失败文件定位补丁，即使步骤名包含 V8，也要先排除补丁冲突。发布后核对 Release 中的安装包及同名 `.sha256`，再按[手机安装与启动验证](2026-12-18-termux-install.md)检查运行时依赖。
+在目标源码上按 `patches` 的顺序试套全部功能补丁，再试套独立语言补丁。每份使用 `patch --batch --forward --fuzz=0 -p1`。出现 `.rej` 时按失败文件定位冲突。发布后核对 Release 中的安装包及同名 `.sha256`，再按[手机安装与启动验证](2026-12-18-termux-install.md)检查运行时依赖。
 
 核对排队的定时任务时，比较上一轮发布提交与本轮 `plan` 检出的提交。若只新增了上一轮的版本记录，且所有构建输入相同，本轮应跳过编译。若继续构建，核对各任务检出的本仓库提交和进度检查的 `head_sha` 均与 `revision` 一致。
 
