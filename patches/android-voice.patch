@@ -61,9 +61,81 @@
          let environment = child_environment(std::env::vars_os());
          #[cfg(target_os = "linux")]
          let environment = {
+@@ -279,6 +319,15 @@
+             "unexpected voice helper response"
+         );
+         Ok(())
++    }
++
++    #[cfg(target_os = "android")]
++    pub(crate) async fn toggle_output(&mut self) -> Result<crate::OutputChange> {
++        let response = self.request(Message::ToggleOutput {}, DEADLINE).await?;
++        let Message::OutputChanged { change } = response else {
++            anyhow::bail!("unexpected voice helper response");
++        };
++        Ok(change)
+     }
+
+     async fn request(&mut self, request: Message, deadline: Duration) -> Result<Message> {
+--- a/codex-rs/realtime-webrtc/src/lib.rs
++++ b/codex-rs/realtime-webrtc/src/lib.rs
+@@ -17,6 +17,8 @@
+ pub use protocol::AudioState;
+ pub use protocol::MAX_FRAME_BYTES;
+ pub use protocol::Message;
++#[cfg(target_os = "android")]
++pub use protocol::OutputChange;
+ pub use protocol::RUNTIME_ENVIRONMENT;
+ pub use protocol::SessionDescription;
+ pub use protocol::decode_frame;
+--- a/codex-rs/realtime-webrtc/src/protocol.rs
++++ b/codex-rs/realtime-webrtc/src/protocol.rs
+@@ -6,6 +6,14 @@
+
+ use serde::Deserialize;
+ use serde::Serialize;
++
++#[cfg(target_os = "android")]
++#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
++pub enum OutputChange {
++    Media,
++    Communication,
++    Failed,
++}
+
+ pub const MAX_FRAME_BYTES: usize = 128 * 1024;
+
+@@ -117,6 +125,10 @@
+     DevicesOpened {},
+     SetAudioControls { controls: AudioControls },
+     AudioControlsApplied {},
++    #[cfg(target_os = "android")]
++    ToggleOutput {},
++    #[cfg(target_os = "android")]
++    OutputChanged { change: OutputChange },
+     InspectAudio {},
+     AudioState { state: AudioState },
+     Close {},
 --- a/codex-rs/realtime-webrtc/src/session.rs
 +++ b/codex-rs/realtime-webrtc/src/session.rs
-@@ -84,14 +84,22 @@
+@@ -34,12 +34,16 @@
+         blocking::SyncSender<std::result::Result<(), crate::ConnectionError>>,
+     ),
+     Controls(AudioControls),
++    #[cfg(target_os = "android")]
++    ToggleOutput,
+ }
+
+ #[derive(Default)]
+ struct State {
+     microphone: AtomicU16,
+     speaker: AtomicU16,
++    #[cfg(target_os = "android")]
++    output_change: Mutex<Option<crate::OutputChange>>,
+     error: Mutex<Option<(ConnectionError, String)>>,
+ }
+
+@@ -84,14 +88,22 @@
      /// Check package availability without loading native code or touching any audio device.
      /// Linux packages may pair a musl application with a GNU helper; startup checks host loading.
      pub fn is_supported() -> bool {
@@ -94,7 +166,7 @@
      }
 
      /// Called off the UI thread. Cancellation also owns startup before a handle is returned.
-@@ -100,10 +108,6 @@
+@@ -100,10 +112,6 @@
          selection: AudioDeviceSelection,
          call: VoiceCall,
      ) -> Result<StartedRealtimeWebrtcSession> {
@@ -105,7 +177,7 @@
          let build_commit = codex_build_info::BuildInfo::get().build_commit().to_owned();
          let (sender, receiver) = mpsc::channel(/*buffer*/ 8);
          let (offer, result) = blocking::sync_channel(/*bound*/ 1);
-@@ -144,7 +148,7 @@
+@@ -144,7 +152,7 @@
                      report_failure(ConnectionError::Transport, call.claim().await)?;
                      let host = report_failure(
                          ConnectionError::HelperStartup,
@@ -114,7 +186,7 @@
                      )?;
                      let host = report_failure(
                          ConnectionError::RuntimeInitialization,
-@@ -181,6 +185,7 @@
+@@ -181,6 +189,7 @@
  }
 
  // Availability is not proof of runtime integrity, device access, or session connectivity.
@@ -122,6 +194,49 @@
  fn package_has_runtime(package: &std::path::Path) -> bool {
      let voice = package.join("codex-resources/voice");
      let (helper, runtime) = if cfg!(target_os = "macos") {
+@@ -249,6 +258,18 @@
+
+     pub fn take_microphone_peak(&self) -> u16 {
+         self.0.state.microphone.swap(/*val*/ 0, Ordering::AcqRel)
++    }
++
++    #[cfg(target_os = "android")]
++    pub fn toggle_output(&self) -> Result<()> {
++        self.0.sender.try_send(Command::ToggleOutput)
++            .map_err(|_| anyhow::anyhow!("voice output control unavailable"))
++    }
++
++    #[cfg(target_os = "android")]
++    pub fn take_output_change(&self) -> Option<crate::OutputChange> {
++        self.0.state.output_change.lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner).take()
+     }
+
+     pub fn take_speaker_peak(&self) -> u16 {
+@@ -314,6 +335,14 @@
+                     connected = true;
+                     let _ = complete.send(Ok(()));
+                 }
++                #[cfg(target_os = "android")]
++                Some(Command::ToggleOutput) => {
++                    if connected {
++                        let change = report_failure(ConnectionError::AudioControls, host.toggle_output().await)?;
++                        *state.output_change.lock()
++                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(change);
++                    }
++                }
+                 Some(Command::Controls(next)) => {
+                     if connected {
+                         report_failure(ConnectionError::AudioControls, host.set_audio_controls(next).await)?;
+@@ -370,6 +399,8 @@
+     for _ in 0..commands.max_capacity() {
+         match commands.try_recv() {
+             Ok(Command::Controls(_)) => {}
++            #[cfg(target_os = "android")]
++            Ok(Command::ToggleOutput) => {}
+             Err(mpsc::error::TryRecvError::Empty) => return dispatch(*controls),
+             Ok(Command::Answer(..)) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                 anyhow::bail!("voice startup control sequence invalid");
 --- a/codex-rs/realtime-webrtc/tests/common/mod.rs
 +++ b/codex-rs/realtime-webrtc/tests/common/mod.rs
 @@ -82,6 +82,8 @@
@@ -133,6 +248,27 @@
      let mut child = Command::new(root.join("bin").join(APP))
          .args(["--exact", test, "--nocapture"])
          .current_dir(root)
+--- a/codex-rs/tui/src/app.rs
++++ b/codex-rs/tui/src/app.rs
+@@ -1458,6 +1458,18 @@
+             }
+             return Ok(AppRunControl::Continue);
+         }
++        #[cfg(target_os = "android")]
++        if let TuiEvent::Key(key) = &event
++            && key.kind == KeyEventKind::Press
++            && crate::key_hint::plain(KeyCode::F(10)).is_press(*key)
++            && !self.chat_widget.cloud_connection_pending()
++            && self.active_keymap_contexts().contains(crate::keymap::KeymapContext::Voice)
++            && let Some(thread) = self.voice_owner_thread_id()
++            && let Some(owner) = self.voice_widget_for_thread(thread)
++        {
++            owner.toggle_realtime_output();
++            return Ok(AppRunControl::Continue);
++        }
+         if self.reconnect.offline
+             && !self.chat_widget.keymap_contexts().is_warnings()
+             && !matches!(&self.overlay, Some(Overlay::Transcript(_)))
 --- a/codex-rs/tui/src/app/realtime_settings.rs
 +++ b/codex-rs/tui/src/app/realtime_settings.rs
 @@ -129,12 +129,7 @@
@@ -149,9 +285,187 @@
                      codex_build_info::BuildInfo::get().build_commit(),
                  )
                  .await?;
+--- a/codex-rs/tui/src/bottom_pane/chat_composer/snapshot_tests.rs
++++ b/codex-rs/tui/src/bottom_pane/chat_composer/snapshot_tests.rs
+@@ -219,6 +219,8 @@
+                 if voice_active {
+                     composer.set_voice_strip(
+                         Some(VoiceStripState {
++                            #[cfg(target_os = "android")]
++                            output_hint: None,
+                             mute_hint: None,
+                             phase: VoiceStripPhase::Active,
+                             microphone_live: true,
+--- a/codex-rs/tui/src/bottom_pane/voice_strip.rs
++++ b/codex-rs/tui/src/bottom_pane/voice_strip.rs
+@@ -27,6 +27,8 @@
+
+ #[derive(Clone, Debug, Eq, PartialEq)]
+ pub(crate) struct VoiceStripState {
++    #[cfg(target_os = "android")]
++    pub(crate) output_hint: Option<&'static str>,
+     pub(crate) mute_hint: Option<ShortcutHint>,
+     pub(crate) phase: VoiceStripPhase,
+     pub(crate) microphone_live: bool,
+@@ -94,64 +96,66 @@
+         } else {
+             "◌".dark_gray()
+         };
+-        let activity = format!(" {}", self.state.activity).into();
+-        let mut status = Line::from(vec!["voice ".dim(), marker, activity]);
+-        let mute = self.state.mute_hint.map_or_else(
+-            || "/voice mute".to_string(),
+-            |hint| {
+-                format!(
+-                    "{} {}",
+-                    hint.display_label(),
+-                    if self.state.microphone_muted {
+-                        "unmute"
+-                    } else {
+-                        "mute  "
+-                    }
+-                )
+-            },
+-        );
+-        let full_controls = format!("{mute}   /voice stop");
+         let available = usize::from(area.width);
++        let title = "voice";
++        let activity = self.state.activity;
++        let mut status = Line::from(vec![
++            format!("{title} ").dim(),
++            marker,
++            format!(" {activity}").into(),
++        ]);
++        let mute = "mute";
++        let unmute = "unmute";
++        let action = if self.state.microphone_muted { unmute } else { mute };
++        let mut controls = Line::default();
++        if let Some(hint) = self.state.mute_hint {
++            controls.spans.extend(hint.spans());
++            let pad = mute.width().max(unmute.width()) - action.width();
++            controls.spans.push(format!(" {action}{}", " ".repeat(pad)).dim());
++        } else {
++            controls.spans.push("/voice mute".dim());
++        }
++        let stop = "/voice stop";
+         let can_mute = !connecting || self.state.microphone_live || self.state.microphone_muted;
+-        if can_mute
+-            && available < status.width() + full_controls.width() + 1
+-            && available >= "voice ".len() + full_controls.width() + 2
+-        {
++        #[cfg(target_os = "android")]
++        if let Some(output) = self.state.output_hint {
++            let switch = format!("   f10 {output}");
++            if available >= title.width() + controls.width() + switch.width() + stop.width() + 4 {
++                controls.spans.push(switch.dim());
++            } else if available >= title.width() + controls.width() + stop.width() + 10 {
++                controls.spans.push("   f10".dim());
++            }
++        }
++        controls.spans.push(format!("   {stop}").dim());
++        if !can_mute || available < title.width() + controls.width() + 1 {
++            controls = Line::from(stop.dim());
++        }
++        if controls.width() > stop.width() && available < status.width() + controls.width() + 1 {
+             status.spans.pop();
+         }
+-        let show_full_controls = can_mute && available > status.width() + full_controls.width();
+-        let controls = if show_full_controls {
+-            full_controls.as_str()
+-        } else {
+-            "/voice stop"
+-        };
+         if available < status.width() + controls.width() + 1 {
+-            status = Line::from(vec!["voice".dim()]);
++            status = Line::from(title.dim());
++        }
++        if available < status.width() + controls.width() + 1 {
++            status = Line::default();
+         }
+         status.spans.push(
+             " ".repeat(available.saturating_sub(status.width() + controls.width()))
+                 .into(),
+         );
+-        if show_full_controls && let Some(hint) = self.state.mute_hint {
+-            status.spans.extend(hint.spans());
+-            status.spans.push(if self.state.microphone_muted {
+-                " unmute   /voice stop".dim()
+-            } else {
+-                " mute     /voice stop".dim()
+-            });
+-        } else {
+-            status.spans.push(controls.dim());
+-        }
++        status.spans.extend(controls.spans);
+         Paragraph::new(status).render(Rect::new(area.x, area.y, area.width, /*height*/ 1), buf);
+         if !self.state.animations || area.height < 2 {
+             return;
+         }
++        let mic = "mic";
++        let assistant = "codex";
+         let meter_width = available
+-            .saturating_sub(/*rhs*/ 14)
++            .saturating_sub(mic.width() + assistant.width() + 6)
+             .saturating_div(/*rhs*/ 2)
+             .min(/*other*/ 6);
+         let mut meters = Vec::with_capacity(meter_width * 2 + 2);
+-        meters.push("  mic ".dim());
++        meters.push(format!("  {mic} ").dim());
+         append_voice_history(
+             &mut meters,
+             &self.state.microphone_history,
+@@ -159,7 +163,7 @@
+             Color::Cyan,
+             self.state.microphone_muted || !self.state.microphone_live,
+         );
+-        meters.push("  codex ".dim());
++        meters.push(format!("  {assistant} ").dim());
+         append_voice_history(
+             &mut meters,
+             &self.state.speaker_history,
+--- a/codex-rs/tui/src/bottom_pane/voice_strip_tests.rs
++++ b/codex-rs/tui/src/bottom_pane/voice_strip_tests.rs
+@@ -8,6 +8,8 @@
+ fn active_strip() -> VoiceStrip {
+     VoiceStrip::new(
+         VoiceStripState {
++            #[cfg(target_os = "android")]
++            output_hint: None,
+             mute_hint: crate::keymap::RuntimeKeymap::defaults()
+                 .chat
+                 .voice_mute_hint(),
+@@ -167,3 +169,19 @@
+     }
+     insta::assert_snapshot!(layouts.join("\n\n"));
+ }
++
++#[cfg(target_os = "android")]
++#[test]
++fn output_switch_shares_the_voice_row_without_clipping_stop() {
++    let mut strip = active_strip();
++    for output in ["speaker", "earpiece", "retry"] {
++        strip.state.output_hint = Some(output);
++        let (wide, _) = rows(&strip, 64);
++        assert!(wide.contains(&format!("f10 {output}")));
++        for width in [22, 37, 47, 64] {
++            let (text, buffer) = rows(&strip, width);
++            assert!(text.lines().next().unwrap().ends_with("/voice stop"));
++            assert_eq!(buffer[(width - 1, 0)].symbol(), " ");
++        }
++    }
++}
 --- a/codex-rs/tui/src/chatwidget/realtime.rs
 +++ b/codex-rs/tui/src/chatwidget/realtime.rs
-@@ -339,8 +339,7 @@
+@@ -185,6 +185,8 @@
+     pub(super) end: RealtimeEnd,
+     failure_recorded: bool,
+     sleep_stop: SleepStop,
++    #[cfg(target_os = "android")]
++    output_change: Option<codex_realtime_webrtc::OutputChange>,
+     microphone_muted: bool,
+     microphone_level: usize,
+     speaker_level: usize,
+@@ -339,8 +341,7 @@
 
          if !RealtimeWebrtcSession::is_supported() {
              self.add_error_message(
@@ -161,6 +475,54 @@
              );
              return;
          }
+--- a/codex-rs/tui/src/chatwidget/realtime/recording_controls.rs
++++ b/codex-rs/tui/src/chatwidget/realtime/recording_controls.rs
+@@ -4,6 +4,17 @@
+ use super::*;
+
+ impl ChatWidget {
++    #[cfg(target_os = "android")]
++    pub(crate) fn toggle_realtime_output(&mut self) {
++        if self.realtime_conversation.phase == RealtimeConversationPhase::Active
++            && let Some(handle) = &self.realtime_conversation.handle
++            && handle.toggle_output().is_err()
++        {
++            self.realtime_conversation.output_change = Some(codex_realtime_webrtc::OutputChange::Failed);
++            self.update_realtime_footer();
++        }
++    }
++
+     pub(crate) fn toggle_realtime_microphone(&mut self) {
+         let muted = !self.realtime_conversation.microphone_muted;
+         if let Some(handle) = self.realtime_conversation.handle.as_ref() {
+@@ -155,6 +166,11 @@
+             return;
+         }
+         let handle = handle.clone();
++        #[cfg(target_os = "android")]
++        if let Some(change) = handle.take_output_change() {
++            self.realtime_conversation.output_change = Some(change);
++            self.update_realtime_footer();
++        }
+         self.refresh_realtime_audio_meters(Instant::now(), || {
+             (handle.take_microphone_peak(), handle.take_speaker_peak())
+         });
+@@ -272,6 +288,15 @@
+             "listening"
+         };
+         self.bottom_pane.set_voice_strip(Some(VoiceStripState {
++            #[cfg(target_os = "android")]
++            output_hint: (active && self.realtime_conversation.handle.is_some()).then(|| {
++                use codex_realtime_webrtc::OutputChange;
++                match self.realtime_conversation.output_change {
++                    Some(OutputChange::Media) => "earpiece",
++                    Some(OutputChange::Failed) => "retry",
++                    Some(OutputChange::Communication) | None => "speaker",
++                }
++            }),
+             mute_hint: self.chat_keymap.voice_mute_hint(),
+             phase: if active {
+                 VoiceStripPhase::Active
 --- a/codex-rs/voice-host/Cargo.toml
 +++ b/codex-rs/voice-host/Cargo.toml
 @@ -38,6 +38,11 @@
@@ -177,7 +539,7 @@
  codex-install-context = { workspace = true }
 --- /dev/null
 +++ b/codex-rs/voice-host/src/android_devices.rs
-@@ -0,0 +1,333 @@
+@@ -0,0 +1,362 @@
 +//! Android uses the system default mono route. A single worker owns both
 +//! AAudio streams, Opus state, the reorder window and all partial writes.
 +
@@ -217,6 +579,7 @@
 +
 +use crate::audio_track::AudioTrack;
 +use crate::incoming::ReceivedRtp;
++use crate::runtime::OutputUsage;
 +use crate::runtime::RATE;
 +use crate::runtime::Runtime;
 +use crate::runtime::Stream;
@@ -244,6 +607,7 @@
 +    runtime: Rc<Runtime>,
 +    input: Option<Stream>,
 +    output: Option<Stream>,
++    route: OutputUsage,
 +    speaker: Option<Speaker>,
 +    worker: CaptureWorker,
 +}
@@ -266,8 +630,9 @@
 +        // first enabling control, and each later unmute uses a fresh input.
 +        Ok(Self {
 +            runtime: runtime.clone(),
-+            input: Some(runtime.open(true)?),
-+            output: Some(runtime.open(false)?),
++            input: Some(runtime.open(/*output*/ None)?),
++            output: Some(runtime.open(Some(OutputUsage::Communication))?),
++            route: OutputUsage::Communication,
 +            speaker: None,
 +            worker: CaptureWorker {
 +                buffers: Arc::new(Buffers::new(RATE, RATE)),
@@ -275,6 +640,32 @@
 +                pending: Default::default(),
 +            },
 +        })
++    }
++
++    pub(super) fn toggle_output(&mut self) -> io::Result<codex_realtime_webrtc::OutputChange> {
++        use codex_realtime_webrtc::OutputChange;
++
++        if !self.runtime.supports_usage() {
++            return Ok(OutputChange::Failed);
++        }
++        let (route, change) = match self.route {
++            OutputUsage::Communication => (OutputUsage::Media, OutputChange::Media),
++            OutputUsage::Media => (OutputUsage::Communication, OutputChange::Communication),
++        };
++        // Keep the old stream until the replacement is ready. A suppressed
++        // speaker must remain silent until the next unsuppress control.
++        let mut next = self.runtime.open(Some(route))?;
++        if self.speaker.is_some() {
++            next.start()?;
++        }
++        self.output = Some(next);
++        self.route = route;
++        while self.worker.buffers.rendered.pop().is_some() {}
++        if let Some(speaker) = &mut self.speaker {
++            speaker.state.reference.reset();
++        }
++        self.worker.processor.reset_render();
++        Ok(change)
 +    }
 +
 +    pub(super) fn take_state(&self) -> io::Result<AudioState> {
@@ -303,7 +694,7 @@
 +        if !controls.microphone_muted && microphone != buffers.microphone.load(Ordering::Acquire) {
 +            let mut input = match self.input.take() {
 +                Some(stream) => stream,
-+                None => self.runtime.open(true)?,
++                None => self.runtime.open(/*output*/ None)?,
 +            };
 +            input.start()?;
 +            self.input = Some(input);
@@ -311,7 +702,7 @@
 +        if !controls.speaker_suppressed && speaker != buffers.speaker.load(Ordering::Acquire) {
 +            let mut output = match self.output.take() {
 +                Some(stream) => stream,
-+                None => self.runtime.open(false)?,
++                None => self.runtime.open(Some(self.route))?,
 +            };
 +            output.start()?;
 +            self.output = Some(output);
@@ -803,7 +1194,7 @@
 +}
 --- /dev/null
 +++ b/codex-rs/voice-host/src/android_runtime.rs
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,235 @@
 +//! Private AAudio bindings. The media worker owns all calls and performs
 +//! nonblocking I/O so no native callback can outlive a mute or stream close.
 +
@@ -824,7 +1215,12 @@
 +
 +pub(super) const RATE: u32 = 48_000;
 +const FORMAT_PCM_FLOAT: i32 = 2;
-+const USAGE_VOICE_COMMUNICATION: i32 = 2;
++#[derive(Clone, Copy)]
++#[repr(i32)]
++pub(super) enum OutputUsage {
++    Media = 1,
++    Communication = 2,
++}
 +const INPUT_PRESET_VOICE_COMMUNICATION: i32 = 7;
 +
 +pub(super) struct Runtime {
@@ -898,7 +1294,12 @@
 +        }
 +    }
 +
-+    pub(super) fn open(self: &Rc<Self>, input: bool) -> io::Result<Stream> {
++    pub(super) fn supports_usage(&self) -> bool {
++        self.usage.is_some()
++    }
++
++    pub(super) fn open(self: &Rc<Self>, output: Option<OutputUsage>) -> io::Result<Stream> {
++        let input = output.is_none();
 +        let mut builder = ptr::null_mut();
 +        let mut stream = ptr::null_mut();
 +        // SAFETY: AAudio guarantees successful opens use the explicitly specified
@@ -917,8 +1318,8 @@
 +            if input && let Some(preset) = self.preset {
 +                preset(builder, INPUT_PRESET_VOICE_COMMUNICATION);
 +            }
-+            if !input && let Some(usage) = self.usage {
-+                usage(builder, USAGE_VOICE_COMMUNICATION);
++            if let (Some(output), Some(usage)) = (output, self.usage) {
++                usage(builder, output as i32);
 +            }
 +            let status = (self.open)(builder, &mut stream);
 +            (self.delete)(builder);
@@ -1169,7 +1570,7 @@
                  // Bound one pass to the ingress queue capacity so new media
                  // cannot indefinitely postpone a waiting privacy control.
                  for _ in 0..64 {
-@@ -174,11 +185,16 @@
+@@ -174,12 +185,30 @@
              Ok(Message::ListDevices { kind }) => Message::DeviceList {
                  devices: devices::list_devices(kind)?,
              },
@@ -1188,8 +1589,22 @@
 +                    _runtime,
 +                )?);
                  Message::DevicesOpened {}
++            }
++            #[cfg(target_os = "android")]
++            Ok(Message::ToggleOutput {}) => {
++                let devices = devices.as_mut()
++                    .ok_or_else(|| io::Error::other("audio devices not open"))?;
++                Message::OutputChanged {
++                    change: devices.toggle_output()
++                        .unwrap_or(codex_realtime_webrtc::OutputChange::Failed),
++                }
++            }
++            #[cfg(target_os = "android")]
++            Ok(Message::OutputChanged { .. }) => {
++                return Err(io::Error::other("unexpected voice helper reply"));
              }
              Ok(Message::SetAudioControls { controls }) => {
+                 phase.set(HelperExitStage::AudioControls);
 --- a/codex-rs/voice-host/src/processing.rs
 +++ b/codex-rs/voice-host/src/processing.rs
 @@ -1,6 +1,8 @@

@@ -1595,3 +1595,53 @@
  }
 
  impl Route {
+--- a/codex-rs/tui/src/bottom_pane/voice_strip.rs
++++ b/codex-rs/tui/src/bottom_pane/voice_strip.rs
+@@ -3,6 +3,7 @@
+ //! Reduced motion hides the sample-history row while preserving voice controls.
+
+ use crate::key_hint::ShortcutHint;
++use crate::localization::tr;
+ use crate::motion::MotionMode;
+ use crate::motion::loading_glyph;
+ use crate::render::renderable::Renderable;
+@@ -97,15 +98,15 @@
+             "◌".dark_gray()
+         };
+         let available = usize::from(area.width);
+-        let title = "voice";
+-        let activity = self.state.activity;
++        let title = tr("voice");
++        let activity = tr(self.state.activity);
+         let mut status = Line::from(vec![
+             format!("{title} ").dim(),
+             marker,
+             format!(" {activity}").into(),
+         ]);
+-        let mute = "mute";
+-        let unmute = "unmute";
++        let mute = tr("mute");
++        let unmute = tr("unmute");
+         let action = if self.state.microphone_muted { unmute } else { mute };
+         let mut controls = Line::default();
+         if let Some(hint) = self.state.mute_hint {
+@@ -119,7 +120,7 @@
+         let can_mute = !connecting || self.state.microphone_live || self.state.microphone_muted;
+         #[cfg(target_os = "android")]
+         if let Some(output) = self.state.output_hint {
+-            let switch = format!("   f10 {output}");
++            let switch = format!("   f10 {}", tr(output));
+             if available >= title.width() + controls.width() + switch.width() + stop.width() + 4 {
+                 controls.spans.push(switch.dim());
+             } else if available >= title.width() + controls.width() + stop.width() + 10 {
+@@ -148,8 +149,8 @@
+         if !self.state.animations || area.height < 2 {
+             return;
+         }
+-        let mic = "mic";
+-        let assistant = "codex";
++        let mic = tr("mic");
++        let assistant = if crate::localization::is_chinese() { "Codex" } else { "codex" };
+         let meter_width = available
+             .saturating_sub(mic.width() + assistant.width() + 6)
+             .saturating_div(/*rhs*/ 2)
