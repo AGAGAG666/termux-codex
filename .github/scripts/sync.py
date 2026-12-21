@@ -13,13 +13,13 @@ import threading
 import time
 import tomllib
 
-patch = b"".join(Path("patches", name).read_bytes() for name in (
+patches = (
     "local-history.patch",
     "composer-predictions.patch",
     "empty-session-end.patch",
     "account-switching.patch",
     "android-voice.patch",
-))
+)
 recipe = Path("termux-packages/packages/codex/build.sh")
 localization = {
     "localization.diff": Path("patches/localization.patch"),
@@ -32,22 +32,28 @@ def api(endpoint):
     return json.loads(subprocess.check_output(["gh", "api", "repos/" + endpoint]))
 
 
+def feature_patch():
+    return b"".join(Path("patches", name).read_bytes() for name in patches)
+
+
 def plan():
-    latest = api("openai/codex/releases/latest")
+    record = Path("upstream.json")
+    previous = json.loads(record.read_text()) if record.exists() else {}
+    benchmark = os.environ.get("BENCHMARK") in ("cold", "voice")
+    latest = (dict(tag_name="rust-v" + previous["codex"], prerelease=False) if benchmark
+              else api("openai/codex/releases/latest"))
     tag = latest["tag_name"]
     if latest["prerelease"] or not re.fullmatch(r"rust-v\d+\.\d+\.\d+", tag):
         sys.exit(f"Unexpected stable release: {tag}")
     version = tag.removeprefix("rust-v")
-    inputs = dict(codex=version, patch_sha256=hashlib.sha256(patch).hexdigest())
+    inputs = dict(codex=version, patch_sha256=hashlib.sha256(feature_patch()).hexdigest())
     inputs["build_inputs"] = {
         str(path): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in (*localization.values(), Path(".github/scripts/sync.py"), Path(".github/workflows/termux.yml"))
     }
-    record = Path("upstream.json")
-    previous = json.loads(record.read_text()) if record.exists() else {}
     if previous and tuple(map(int, version.split("."))) < tuple(map(int, previous["codex"].split("."))):
         sys.exit("Refusing a Codex downgrade")
-    publish = (
+    publish = not benchmark and (
         version != previous.get("codex")
         or inputs["patch_sha256"] != previous.get("patch_sha256")
         or any(previous["build_inputs"].get(path) != inputs["build_inputs"][path]
@@ -56,7 +62,7 @@ def plan():
     if not publish and os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch":
         print("Codex, feature patches and translations are unchanged.")
         return
-    termux = api("termux/termux-packages/commits?path=packages/codex&per_page=1")[0]["sha"]
+    termux = previous["termux"] if benchmark else api("termux/termux-packages/commits?path=packages/codex&per_page=1")[0]["sha"]
     if not re.fullmatch("[0-9a-f]{40}", termux):
         sys.exit("Invalid Termux revision")
     serial = previous.get("serial", 2) + 1
@@ -109,6 +115,32 @@ def snapshot():
         print(f"new={incoming}", file=out)
 
 
+def source_times():
+    # Cargo compares local inputs to dep-info timestamps. Extraction and patching
+    # can both reset mtimes, even when the bytes are identical (or reverted).
+    target = Path(os.environ["CARGO_TARGET_DIR"])
+    target.mkdir(parents=True, exist_ok=True)
+    manifest = target / "termux-sources.json"
+    previous = json.loads(manifest.read_text()) if manifest.exists() else {}
+    current = {}
+    changed = 0
+    for path in Path(".").rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        old = previous.get(str(path))
+        if old and old[0] == digest:
+            os.utime(path, ns=(old[1], old[1]))
+            current[str(path)] = old
+            continue
+        path.touch()
+        current[str(path)] = (digest, path.stat().st_mtime_ns)
+        changed += 1
+    manifest.write_text(json.dumps(current))
+    print(f"Rust inputs: {len(current) - changed} unchanged, {changed} new or modified")
+
+
 def prepare():
     info = json.loads(os.environ["CANDIDATE"])
     text = recipe.read_text()
@@ -126,7 +158,8 @@ def prepare():
     text = text.replace(f'TERMUX_PKG_VERSION="{official}"',
                         f'TERMUX_PKG_VERSION="{version}"\nTERMUX_PKG_REVISION={suffix}')
     text = text.replace(digest, info["sha256"])
-    (recipe.parent / "codex-local.diff").write_bytes(patch)
+    (recipe.parent / "codex-local.diff").write_bytes(feature_patch())
+    shutil.copyfile(__file__, recipe.parent / "sync.py")
     for name, path in localization.items():
         shutil.copyfile(path, recipe.parent / name)
     # Keep Termux's own source patches, vendoring, build flags and package layout.
@@ -162,6 +195,10 @@ def prepare():
             python3 "$builder/localize.py" scan "$builder/zh-CN.json" "$HOME/.cargo/localization/scan.json"
             echo build_failed > "$retry"
         )
+        local abi
+        abi=$({ rustc -vV; $CC --version; sha256sum "$TERMUX_PREFIX"/lib/lib{ssl,crypto,opus}.so; } | sha256sum)
+        export CARGO_TARGET_DIR="$HOME/.cargo/termux-target/${abi%% *}"
+        python3 "$builder/sync.py" source-times
     fi""",
         "termux_step_make_install() {": '''termux_step_make_install() {
     rm -f "$HOME/.cargo/localization/retry"
@@ -175,6 +212,8 @@ def prepare():
         if text.splitlines().count(anchor) != 1:
             sys.exit(f"Termux build hook changed: {anchor}")
         text = text.replace("\n" + anchor + "\n", "\n" + replacement + "\n")
+    text = text.replace("target/${CARGO_TARGET_NAME}/${_folder}/",
+                        '"${CARGO_TARGET_DIR:-target}"/${CARGO_TARGET_NAME}/${_folder}/')
     recipe.write_text(text)
     with open(os.environ["GITHUB_OUTPUT"], "a") as out:
         print(f"version={version}-{suffix}", file=out)
@@ -265,4 +304,5 @@ def progress():
     worker.join()
 
 
-{"plan": plan, "snapshot": snapshot, "prepare": prepare, "build": build, "progress": progress}[sys.argv[1]]()
+{"plan": plan, "snapshot": snapshot, "prepare": prepare, "build": build,
+ "progress": progress, "source-times": source_times}[sys.argv[1]]()

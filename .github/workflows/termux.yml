@@ -3,6 +3,12 @@ on:
   schedule:
     - cron: '23 */6 * * *'
   workflow_dispatch:
+    inputs:
+      benchmark:
+        description: Cold target or a voice-host edit on the last released upstream. Neither publishes.
+        type: choice
+        options: [normal, cold, voice]
+        default: normal
   push:
     branches: [main]
     paths:
@@ -44,6 +50,7 @@ jobs:
       - name: Check stable Codex and Termux recipe
         id: plan
         env:
+          BENCHMARK: ${{ inputs.benchmark }}
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/sync.py plan
       - name: Prepare next snapshot
@@ -113,6 +120,20 @@ jobs:
           sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
           df -h .
 
+      - name: Simulate a voice-host edit in the runner only
+        if: inputs.benchmark == 'voice'
+        run: sed -i 's/Android audio unavailable/Android audio unavailable (cache probe)/' termux-packages/packages/codex/codex-local.diff
+
+      - name: Restore compiled Rust dependencies and workspace
+        id: rust
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .cargo-cache/termux-target
+          key: rust-arm64-v1-${{ needs.plan.outputs.termux }}-${{ fromJSON(needs.plan.outputs.candidate).sha256 }}-${{ hashFiles('termux-packages/packages/codex/**') }}
+          restore-keys: rust-arm64-v1-${{ needs.plan.outputs.termux }}-${{ fromJSON(needs.plan.outputs.candidate).sha256 }}-
+          lookup-only: ${{ inputs.benchmark == 'cold' }}
+          fail-on-cache-miss: ${{ inputs.benchmark == 'voice' }}
+
       - name: Verify V8 cache and localization writes from the Termux builder
         working-directory: termux-packages
         run: |
@@ -175,8 +196,19 @@ jobs:
           readelf -d "$voice" | grep -E 'RUNPATH|RPATH' | grep -F '/data/data/com.termux/files/usr/lib'
           dpkg-deb -f "$deb" Depends | grep -w libopus
           sha256sum "$deb" | tee "$deb.sha256"
+          if [[ "${{ inputs.benchmark }}" == voice ]]; then
+            grep -aFq 'Android audio unavailable (cache probe)' "$voice"
+          fi
+
+      - name: Save verified Rust build outputs
+        if: inputs.benchmark != 'voice' && steps.rust.outputs.cache-hit != 'true' && fromJSON(steps.compile.outputs.localization).status == 'bilingual'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: .cargo-cache/termux-target
+          key: ${{ steps.rust.outputs.cache-primary-key }}
 
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: inputs.benchmark != 'voice' && inputs.benchmark != 'cold'
         with:
           name: codex-aarch64
           if-no-files-found: error

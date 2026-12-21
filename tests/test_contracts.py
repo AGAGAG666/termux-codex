@@ -92,6 +92,17 @@ class Distribution(unittest.TestCase):
                 if path:
                     shutil.copyfile(ROOT / path, self.root / path)
 
+        self.env.update(GITHUB_EVENT_NAME="workflow_dispatch", RELEASE="invalid", RECIPE="invalid")
+        (self.root / "patches/android-voice.patch").write_bytes(b"pending feature")
+        for mode in ("cold", "voice"):
+            self.env["BENCHMARK"] = mode
+            self.run_script("sync", "plan")
+            fields = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
+            self.assertEqual(fields["publish"], "false")
+            self.assertEqual(fields["termux"], revision)
+            self.assertEqual(json.loads(fields["candidate"])["codex"], "1.2.3")
+            self.output.unlink()
+
     def test_snapshot(self):
         old = self.root / "upstream/codex-rust-v1.2.3"
         old.mkdir(parents=True)
@@ -162,11 +173,31 @@ termux_step_make_install() {{
         prepared = script.read_text()
         self.assertIn('TERMUX_PKG_DEPENDS="git, libc++, openssl, libopus"', prepared)
         self.assertIn('cargo rustc -p codex-voice-host --bin codex-voice-host', prepared)
-        self.assertIn('target/${CARGO_TARGET_NAME}/${_folder}/codex-voice-host', prepared)
+        self.assertIn('"${CARGO_TARGET_DIR:-target}"/${CARGO_TARGET_NAME}/${_folder}/codex-voice-host', prepared)
+        self.assertIn('python3 "$builder/sync.py" source-times', prepared)
+        self.assertIn('export CARGO_TARGET_DIR=', prepared)
         self.assertEqual((pkg / "localization.diff").read_bytes(), (ROOT / "patches/localization.patch").read_bytes())
         parts = ("local-history", "composer-predictions", "empty-session-end", "account-switching", "android-voice")
         self.assertEqual((pkg / "codex-local.diff").read_bytes(),
                          b"".join((ROOT / f"patches/{name}.patch").read_bytes() for name in parts))
+
+    def test_source_times(self):
+        src = self.root / "src"
+        src.mkdir()
+        unchanged = src / "lib.rs"
+        edited = src / "voice.rs"
+        unchanged.write_text("unchanged")
+        self.env["CARGO_TARGET_DIR"] = str(self.root / "target")
+        for index, content in enumerate(("one", "two", "one")):
+            edited.write_text(content)
+            os.utime(edited, (1, 1))
+            os.utime(unchanged, (1, 1))
+            subprocess.run([sys.executable, "-I", self.root / ".github/scripts/sync.py", "source-times"],
+                           cwd=src, env=self.env, check=True)
+            self.assertGreater(edited.stat().st_mtime, 1)
+            if index == 0:
+                original = unchanged.stat().st_mtime_ns
+            self.assertEqual(unchanged.stat().st_mtime_ns, original)
 
     def test_scanner(self):
         src = self.root / "codex-rs/tui/src"
