@@ -539,7 +539,7 @@
  codex-install-context = { workspace = true }
 --- /dev/null
 +++ b/codex-rs/voice-host/src/android_devices.rs
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,396 @@
 +//! Android uses the system default mono route. A single worker owns both
 +//! AAudio streams, Opus state, the reorder window and all partial writes.
 +
@@ -652,20 +652,30 @@
 +            OutputUsage::Communication => (OutputUsage::Media, OutputChange::Media),
 +            OutputUsage::Media => (OutputUsage::Communication, OutputChange::Communication),
 +        };
-+        // Keep the old stream until the replacement is ready. A suppressed
-+        // speaker must remain silent until the next unsuppress control.
-+        let mut next = self.runtime.open(Some(route))?;
-+        if self.speaker.is_some() {
-+            next.start()?;
++        // Overlapping call and media tracks can invalidate the new track.
++        self.output = None;
++        self.reset_output_reference();
++        if let Some(speaker) = &mut self.speaker {
++            speaker.reopen_at = None;
++            speaker.reopens = 0;
++            match self.runtime.start_output(route) {
++                Ok(stream) => self.output = Some(stream),
++                Err(error) => {
++                    speaker.schedule_reopen();
++                    return Err(error);
++                }
++            }
 +        }
-+        self.output = Some(next);
 +        self.route = route;
++        Ok(change)
++    }
++
++    fn reset_output_reference(&mut self) {
 +        while self.worker.buffers.rendered.pop().is_some() {}
 +        if let Some(speaker) = &mut self.speaker {
 +            speaker.state.reference.reset();
 +        }
 +        self.worker.processor.reset_render();
-+        Ok(change)
 +    }
 +
 +    pub(super) fn take_state(&self) -> io::Result<AudioState> {
@@ -721,10 +731,25 @@
 +    }
 +
 +    pub(super) async fn service(&mut self, audio: &mut AudioTrack) -> io::Result<usize> {
-+        let buffers = &self.worker.buffers;
-+        if let (Some(output), Some(speaker)) = (&mut self.output, &mut self.speaker) {
-+            speaker.service(output, buffers)?;
++        if let Some(speaker) = &mut self.speaker {
++            if speaker.reopen_at.is_some_and(|at| Instant::now() >= at) {
++                self.output = Some(self.runtime.start_output(self.route)?);
++                speaker.reopen_at = None;
++            }
++            if let Some(output) = &mut self.output
++                && let Err(error) = speaker.service(output, &self.worker.buffers)
++            {
++                if error.kind() != io::ErrorKind::NotConnected || speaker.reopens >= 2 {
++                    return Err(error);
++                }
++                // Android can disconnect a started stream during an asynchronous
++                // route change. Keep servicing capture and controls while it settles.
++                self.output = None;
++                speaker.schedule_reopen();
++                self.reset_output_reference();
++            }
 +        }
++        let buffers = &self.worker.buffers;
 +        let generation = buffers.microphone.load(Ordering::Acquire);
 +        if generation.is_multiple_of(2)
 +            && let Some(input) = &mut self.input
@@ -774,6 +799,8 @@
 +}
 +
 +struct Speaker {
++    reopen_at: Option<Instant>,
++    reopens: u8,
 +    playout: playout::Playout,
 +    playback: Playback,
 +    state: OutputState,
@@ -784,6 +811,8 @@
 +impl Speaker {
 +    fn new() -> io::Result<Self> {
 +        Ok(Self {
++            reopen_at: None,
++            reopens: 0,
 +            playout: playout::Playout::new()
 +                .map_err(|_| io::Error::other(ServiceFailure::Playout))?,
 +            playback: Playback::default(),
@@ -791,6 +820,11 @@
 +            pcm: [0.0; OUTPUT_BLOCK],
 +            offset: OUTPUT_BLOCK,
 +        })
++    }
++
++    fn schedule_reopen(&mut self) {
++        self.reopens += 1;
++        self.reopen_at = Some(Instant::now() + Duration::from_millis(120));
 +    }
 +
 +    fn prepare(&mut self, buffers: &Buffers, now: Instant) -> io::Result<()> {
@@ -1194,7 +1228,7 @@
 +}
 --- /dev/null
 +++ b/codex-rs/voice-host/src/android_runtime.rs
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,245 @@
 +//! Private AAudio bindings. The media worker owns all calls and performs
 +//! nonblocking I/O so no native callback can outlive a mute or stream close.
 +
@@ -1294,6 +1328,12 @@
 +        }
 +    }
 +
++    pub(super) fn start_output(self: &Rc<Self>, route: OutputUsage) -> io::Result<Stream> {
++        let mut output = self.open(Some(route))?;
++        output.start()?;
++        Ok(output)
++    }
++
 +    pub(super) fn supports_usage(&self) -> bool {
 +        self.usage.is_some()
 +    }
@@ -1379,6 +1419,10 @@
 +                0,
 +            )
 +        };
++        const AAUDIO_ERROR_DISCONNECTED: i32 = -899;
++        if count == AAUDIO_ERROR_DISCONNECTED {
++            return Err(io::ErrorKind::NotConnected.into());
++        }
 +        self.progress(count)
 +    }
 +
