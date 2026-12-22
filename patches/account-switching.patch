@@ -3547,7 +3547,7 @@
 +}
 --- /dev/null
 +++ b/codex-rs/tui/src/app/account_menu.rs
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,550 @@
 +//! Local ChatGPT account picker. Only display metadata and opaque choices reach the TUI.
 +mod picker;
 +
@@ -3558,6 +3558,7 @@
 +use crate::app_event::AppEvent;
 +use crate::app_event::ExitMode;
 +use crate::app_server_session::AppServerSession;
++use crate::provider_guard::text;
 +use crate::tui::Tui;
 +use crate::tui::TuiEvent;
 +use codex_app_server_protocol::AccountSession;
@@ -3573,7 +3574,6 @@
 +pub(super) use picker::Picker;
 +
 +impl App {
-+    /// A successful switch retires every embedded thread. Relaunch after normal TUI shutdown.
 +    pub(super) async fn account_menu(
 +        &mut self,
 +        tui: &mut Tui,
@@ -3589,8 +3589,11 @@
 +                if self.accounts_busy() {
 +                    bail!("Finish active tasks and save or send drafts before changing accounts.");
 +                }
-+                switch_account(server, session, workspace).await?;
-+                return Ok(AppRunControl::Exit(ExitReason::AccountSwitched));
++                if self.reject_pending_permission_root_switch() {
++                    return Ok(AppRunControl::Continue);
++                }
++                let switched = switch_account(server, session, workspace).await;
++                return Box::pin(self.finish_account_switch(tui, server, switched)).await;
 +            }
 +            AccountAction::Add | AccountAction::Reauthenticate(_) => {
 +                let target = match action {
@@ -3629,14 +3632,154 @@
 +        Ok(AppRunControl::Continue)
 +    }
 +
++    async fn finish_account_switch(
++        &mut self,
++        tui: &mut Tui,
++        server: &mut AppServerSession,
++        switched: Result<()>,
++    ) -> Result<AppRunControl> {
++        // Validation can fail either before thread unload or after a workspace rollback.
++        if let Err(error) = switched {
++            let Some(id) = self.current_displayed_thread_id() else {
++                return Err(error);
++            };
++            match server.thread_loaded_list(Default::default()).await {
++                Ok(loaded) if loaded.data.contains(&id.to_string()) => return Err(error),
++                Err(lookup) => {
++                    self.thread_views.detach();
++                    self.chat_widget.pause_unavailable_thread();
++                    bail!("{error} ({lookup})");
++                }
++                Ok(_) => {}
++            }
++            let control = Box::pin(self.reopen_account_conversation(tui, server)).await;
++            self.chat_widget.add_error_message(error.to_string());
++            return Ok(control);
++        }
++        let control = Box::pin(self.reopen_account_conversation(tui, server)).await;
++        self.chat_widget
++            .add_info_message(text("Account switched.").into(), None);
++        Ok(control)
++    }
++
++    async fn reopen_account_conversation(
++        &mut self,
++        tui: &mut Tui,
++        server: &mut AppServerSession,
++    ) -> AppRunControl {
++        let displayed = self.current_displayed_thread_id();
++        let target = match displayed {
++            Some(id) if self.agents().is_parent_owned(id) => self.root_thread_id(),
++            Some(id)
++                if self.chat_widget.has_persistable_activity()
++                    || self
++                        .chat_widget
++                        .rollout_path()
++                        .as_deref()
++                        .is_some_and(super::rollout_path_is_resumable) =>
++            {
++                Some(id)
++            }
++            _ => None,
++        };
++        self.saved_openings.abandon();
++        self.invalidate_parked_views(server.backend_id());
++        // The retired runtime can still send ThreadClosed while a replacement is opening.
++        self.thread_views.detach();
++        self.chat_widget.pause_unavailable_thread();
++        if let Some(id) = displayed {
++            self.threads.overview.blank_sessions.remove(&id);
++        }
++        // AccountUpdated refreshes the other editors after this event handler returns.
++        self.account_email_request_id = None;
++        self.rate_limit_hard_stop_generation = self.rate_limit_hard_stop_generation.wrapping_add(1);
++        self.rate_limit_refresh_state.invalidate_recovery();
++        self.chat_widget.clear_account_models(None);
++        self.model_catalog = self.chat_widget.model_catalog();
++        let refresh_error = match Box::pin(server.bootstrap_for_new_thread(&self.config)).await {
++            Ok(data) => {
++                self.bind_account(server, data);
++                None
++            }
++            Err(error) => {
++                self.chat_widget
++                    .update_account_state(None, None, false, false);
++                Some(error)
++            }
++        };
++
++        // The old and new thread IDs can match even though the subscription was retired.
++        let mut resumed = false;
++        if let Some(thread_id) = target {
++            let session = crate::resume_picker::SessionTarget {
++                backend_id: server.backend_id(),
++                thread_id,
++                cwd: Some(self.chat_widget.config_ref().cwd.to_path_buf()),
++                path: None,
++                history_mode: None,
++            };
++            match Box::pin(self.prepare_target_session(
++                tui,
++                server,
++                &session,
++                super::resume_preparation::ResumeSource::Active,
++            ))
++            .await
++            {
++                Ok(prepared) if prepared.view.is_interactive() => {
++                    match Box::pin(self.activate_prepared_session(tui, server, prepared)).await {
++                        Ok(AppRunControl::Continue) => resumed = true,
++                        Ok(exit) => return exit,
++                        Err(error) => self.chat_widget.add_error_message(error.to_string()),
++                    }
++                }
++                Err(exit @ AppRunControl::Exit(_)) => return exit,
++                _ => {}
++            }
++        }
++        if !resumed {
++            Box::pin(self.start_fresh_session(
++                tui,
++                server,
++                super::session_lifecycle::FreshSessionStart::PreserveCurrentView(None),
++                None,
++                None,
++            ))
++            .await;
++            match self.current_displayed_thread_id() {
++                Some(id) if Some(id) != displayed => {
++                    if target.is_some() {
++                        self.chat_widget.add_info_message(
++                            text("Could not resume the previous conversation. Opened a new one.")
++                                .into(),
++                            None,
++                        );
++                    }
++                }
++                _ => {
++                    self.chat_widget.pause_unavailable_thread();
++                    self.chat_widget.add_error_message(
++                        text("Could not open a new conversation. Try /new.").into(),
++                    );
++                }
++            }
++        }
++        if let Some(error) = refresh_error {
++            self.chat_widget.add_error_message(error.to_string());
++        }
++        tui.frame_requester().schedule_frame();
++        AppRunControl::Continue
++    }
++
 +    fn accounts_busy(&mut self) -> bool {
-+        self.thread_views.iter_mut().any(|(_, view)| {
-+            let chat = &view.chat_widget;
-+            chat.is_user_turn_pending_or_running()
-+                || chat.realtime_conversation_is_running()
-+                || chat.has_queued_follow_up_messages()
-+                || !chat.composer_is_empty()
-+        })
++        self.thread_views
++            .iter_including_voice_mut(&mut self.background_voice)
++            .any(|(_, view)| {
++                let chat = &view.chat_widget;
++                chat.is_user_turn_pending_or_running()
++                    || chat.realtime_conversation_is_running()
++                    || chat.has_unsent_input()
++            })
 +    }
 +
 +    pub(super) fn suspend_account_picker(&mut self, tui: &mut Tui) -> Result<()> {
@@ -3803,6 +3946,157 @@
 +        return Ok(());
 +    }
 +    bail!("Sign in again to use this workspace.");
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::app::rate_limit_refresh::RateLimitReadStatus;
++    use crate::app::rate_limit_refresh::RateLimitRefreshOutcome;
++    use crate::app::tests::make_test_app_with_channels;
++    use crate::app::tests::test_thread_session;
++    use crate::app_event::RateLimitRefreshOrigin;
++    use crate::tui::test_support::make_test_tui;
++    use codex_app_server_client::AppServerEvent;
++    use codex_app_server_protocol::ServerNotification;
++    use codex_app_server_protocol::ThreadClosedNotification;
++    use codex_protocol::ThreadId;
++
++    async fn switch_fixture(app: &mut App) -> Result<(AppServerSession, wiremock::MockServer)> {
++        let model = core_test_support::responses::start_mock_server().await;
++        app_test_support::MockResponsesConfig::new(&model.uri()).write(&app.config.codex_home)?;
++        let cwd = app.config.codex_home.join("project");
++        std::fs::create_dir(&cwd)?;
++        crate::legacy_core::config::set_project_trust_level(
++            &app.config.codex_home,
++            cwd.as_path(),
++            codex_protocol::config_types::TrustLevel::Trusted,
++        )
++        .map_err(std::io::Error::other)?;
++        app.config = app.rebuild_config_for_cwd(cwd.to_path_buf()).await?;
++        let server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
++        app.bind_test_backend(server.backend_id());
++        Ok((server, model))
++    }
++
++    #[tokio::test]
++    async fn switch_reattaches_the_same_saved_id_and_invalidates_old_quota() -> Result<()> {
++        let (mut app, mut events, _ops) = make_test_app_with_channels().await;
++        let (mut server, _model) = Box::pin(switch_fixture(&mut app)).await?;
++        let id = crate::tests::write_session_rollout(
++            app.config.codex_home.as_path(),
++            "2025-01-02T10-00-00",
++            "2025-01-02T10:00:00Z",
++            "saved session",
++            &app.config.model_provider_id,
++            app.config.cwd.as_path(),
++        )?;
++        let mut old = test_thread_session(id, app.config.cwd.to_path_buf());
++        old.thread_name = Some("previous conversation".into());
++        app.enqueue_primary_thread_session(old, Vec::new()).await?;
++        let mut generation = app.rate_limit_hard_stop_generation;
++        let (request_id, old_generation) = app
++            .rate_limit_refresh_state
++            .start(RateLimitRefreshOrigin::Periodic, &mut generation)
++            .expect("pending quota request");
++        let mut tui = make_test_tui()?;
++        let control = Box::pin(app.finish_account_switch(&mut tui, &mut server, Ok(()))).await?;
++        assert!(matches!(control, AppRunControl::Continue));
++        let current = app.rate_limit_hard_stop_generation;
++        assert_eq!(
++            app.rate_limit_refresh_state.finish(
++                request_id,
++                old_generation,
++                current,
++                RateLimitReadStatus::Succeeded
++            ),
++            RateLimitRefreshOutcome::Ignore
++        );
++        assert_eq!(app.active_thread_id(), Some(id));
++        assert!(
++            server
++                .thread_loaded_list(Default::default())
++                .await?
++                .data
++                .contains(&id.to_string())
++        );
++        let closed = ServerNotification::ThreadClosed(ThreadClosedNotification {
++            thread_id: id.to_string(),
++        });
++        app.handle_app_server_event(
++            &server,
++            AppServerEvent::ServerNotification(Box::new(closed)),
++        )
++        .await;
++        app.drain_active_thread_events(&mut tui).await?;
++        assert!(
++            !std::iter::from_fn(|| events.try_recv().ok())
++                .any(|event| matches!(event, AppEvent::Exit(_)))
++        );
++        assert!(!app.chat_widget.read_only_history);
++        server.shutdown().await?;
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn missing_history_opens_a_fresh_thread_and_preflight_failure_keeps_it() -> Result<()> {
++        let (mut app, _events, _ops) = make_test_app_with_channels().await;
++        let (mut server, _model) = Box::pin(switch_fixture(&mut app)).await?;
++        let missing = ThreadId::new();
++        let mut old = test_thread_session(missing, app.config.cwd.to_path_buf());
++        old.thread_name = Some("missing conversation".into());
++        app.configure_test_session_quiet(old);
++        let mut tui = make_test_tui()?;
++        let control = Box::pin(app.finish_account_switch(&mut tui, &mut server, Ok(()))).await?;
++        assert!(matches!(control, AppRunControl::Continue));
++        let fresh = app.active_thread_id().expect("fresh thread");
++        assert_ne!(fresh, missing);
++        let generation = app.rate_limit_hard_stop_generation;
++        let rejected = Err(color_eyre::eyre::eyre!("rejected"));
++        assert!(
++            Box::pin(app.finish_account_switch(&mut tui, &mut server, rejected))
++                .await
++                .is_err()
++        );
++        assert_eq!(app.active_thread_id(), Some(fresh));
++        assert_eq!(app.rate_limit_hard_stop_generation, generation);
++        assert!(!app.chat_widget.read_only_history);
++        server.shutdown().await?;
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn failed_switch_after_unload_reattaches_a_blank_editor() -> Result<()> {
++        let (mut app, _events, _ops) = make_test_app_with_channels().await;
++        let (mut server, _model) = Box::pin(switch_fixture(&mut app)).await?;
++        let unloaded = ThreadId::new();
++        let session = test_thread_session(unloaded, app.config.cwd.to_path_buf());
++        app.enqueue_primary_thread_session(session, Vec::new())
++            .await?;
++        let mut tui = make_test_tui()?;
++        let rejected = Err(color_eyre::eyre::eyre!("workspace validation failed"));
++        let control = Box::pin(app.finish_account_switch(&mut tui, &mut server, rejected)).await?;
++        assert!(matches!(control, AppRunControl::Continue));
++        assert_ne!(
++            app.active_thread_id().expect("replacement thread"),
++            unloaded
++        );
++        assert!(!app.chat_widget.read_only_history);
++        server.shutdown().await?;
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn switch_does_not_discard_a_draft() {
++        let (mut app, _events, _ops) = make_test_app_with_channels().await;
++        assert!(!app.accounts_busy());
++        app.chat_widget.insert_str("keep this draft");
++        assert!(app.accounts_busy());
++        assert_eq!(
++            app.chat_widget.composer_text_with_pending(),
++            "keep this draft"
++        );
++    }
 +}
 --- a/codex-rs/tui/src/app/event_dispatch.rs
 +++ b/codex-rs/tui/src/app/event_dispatch.rs

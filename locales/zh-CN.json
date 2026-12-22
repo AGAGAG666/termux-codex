@@ -272,6 +272,8 @@
   "Access denied for this report.": "无权查看此报表。",
   "Account": "账号",
   "Account switched.": "已切换账号。",
+  "Could not open a new conversation. Try /new.": "无法打开新对话，请尝试 /new。",
+  "Could not resume the previous conversation. Opened a new one.": "无法恢复原对话，已打开新对话。",
   "Account usage and resets.": "查看账号用量和重置机会。",
   "Account {}": "账号 {}",
   "Accounts changed. Reopen the list.": "账号已变化，请重新打开列表。",
