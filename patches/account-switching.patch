@@ -601,7 +601,7 @@
 --- a/codex-rs/app-server/src/request_processors/account_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/account_processor.rs
 @@ -31,6 +31,7 @@
- mod gcp_setup;
+ mod organization_messages;
  mod rate_limit_resets;
  mod security_setup;
 +mod session_usage;
@@ -1047,8 +1047,8 @@
 --- a/codex-rs/features/src/lib.rs
 +++ b/codex-rs/features/src/lib.rs
 @@ -1346,8 +1346,8 @@
-     FeatureSpec {
          id: Feature::ChatgptAccountSwitching,
+         audience: Audience::General,
          key: "chatgpt_account_switching",
 -        stage: Stage::UnderDevelopment,
 -        default_enabled: false,
@@ -4284,7 +4284,7 @@
 +}
 +
  #[allow(clippy::large_enum_variant)]
- #[derive(Debug, IntoStaticStr)]
+ #[derive(Debug)]
  pub(crate) enum AppEvent {
 @@ -965,6 +987,8 @@
          action: RunningTaskExitAction,
@@ -5059,8 +5059,8 @@
 +            | SlashCommand::Account
 +            | SlashCommand::Logout
              | SlashCommand::Archive
+             | SlashCommand::New
              | SlashCommand::Resume
-             | SlashCommand::Model
 --- a/codex-rs/app-server/src/request_processors/account_processor/workspace_routing.rs
 +++ b/codex-rs/app-server/src/request_processors/account_processor/workspace_routing.rs
 @@ -17,6 +17,7 @@
@@ -6032,7 +6032,7 @@
  }
 --- /dev/null
 +++ b/codex-rs/tui/src/app/standalone_logout.rs
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,72 @@
 +//! A local, account-only command. No onboarding, thread creation or session resumption.
 +use crate::TerminalRestoreGuard;
 +use crate::app::account_menu::standalone_logout;
@@ -6072,12 +6072,11 @@
 +        /*strict_config*/ false,
 +        CloudConfigBundleLoader::default(),
 +        codex_feedback::CodexFeedback::new(),
-+        /*log_db*/ None,
-+        /*state_db*/ None,
 +        Arc::new(EnvironmentManager::without_environments(
 +            policy.bind(config.http_client_factory()),
 +        )),
 +        policy,
++        &mut crate::EmbeddedStorage::default(),
 +    ))
 +    .await?;
 +    let mut server = AppServerSession::new(

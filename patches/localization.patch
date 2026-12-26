@@ -987,14 +987,14 @@
      }
 
      /// Command string without the leading '/'. Provided for compatibility with
-@@ -283,6 +285,7 @@
-             | SlashCommand::Export
-             | SlashCommand::Keymap
+@@ -305,6 +307,7 @@
+             | SlashCommand::Copy
+             | SlashCommand::Raw
              | SlashCommand::Tui
 +            | SlashCommand::Language
-             | SlashCommand::Vim
-             | SlashCommand::ElevateSandbox
-             | SlashCommand::Experimental
+             | SlashCommand::Rename
+             | SlashCommand::Mention
+             | SlashCommand::Skills
 --- a/codex-rs/tui/src/status/card.rs
 +++ b/codex-rs/tui/src/status/card.rs
 @@ -409,7 +409,7 @@
@@ -1093,10 +1093,10 @@
 --- a/codex-rs/tui/src/chatwidget/usage.rs
 +++ b/codex-rs/tui/src/chatwidget/usage.rs
 @@ -36,3 +36,3 @@
-                 (true, Some(available_count)) if available_count > 0 => {
--                    (true, format!("{available_count} available"))
-+                    (true, crate::localization::render("{available_count} available", &[&available_count]))
-                 }
+             let (enabled, description) = match self.available_rate_limit_reset_credits {
+-                Some(count) if count > 0 => (true, format!("{count} available")),
++                Some(count) if count > 0 => (true, crate::localization::render("{available_count} available", &[&count])),
+                 None => (true, "Check availability".to_string()),
 @@ -207,6 +207,5 @@
              title: Some("Usage limit resets".to_string()),
 -            subtitle: Some(format!(

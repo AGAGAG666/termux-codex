@@ -106,16 +106,16 @@
  pub const MAX_FRAME_BYTES: usize = 128 * 1024;
 
 @@ -117,6 +125,10 @@
-     DevicesOpened {},
-     SetAudioControls { controls: AudioControls },
+         controls: AudioControls,
+     },
      AudioControlsApplied {},
 +    #[cfg(target_os = "android")]
 +    ToggleOutput {},
 +    #[cfg(target_os = "android")]
 +    OutputChanged { change: OutputChange },
      InspectAudio {},
-     AudioState { state: AudioState },
-     Close {},
+     AudioState {
+         state: AudioState,
 --- a/codex-rs/realtime-webrtc/src/session.rs
 +++ b/codex-rs/realtime-webrtc/src/session.rs
 @@ -34,12 +34,16 @@
