@@ -51,7 +51,7 @@
                  .switch_account_session(params, &self.thread_processor, &self.turn_admission)
 --- /dev/null
 +++ b/codex-rs/app-server/src/request_processors/account_processor/session_usage.rs
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,185 @@
 +//! Read quota with a captured login. Never publish these snapshots as active-account updates.
 +
 +use super::*;
@@ -67,6 +67,7 @@
 +    ) -> AccountSessionUsageResponse {
 +        let mut result = AccountSessionUsageResponse {
 +            plan_type: None,
++            subscription_active_until: None,
 +            limits: Vec::new(),
 +            error: None,
 +            login_expired: false,
@@ -80,7 +81,7 @@
 +            return result;
 +        };
 +        result.plan_type = auth.account_plan_type();
-+        let response = match self.fetch_session_usage(&auth).await {
++        let (auth, response) = match self.fetch_session_usage(&auth).await {
 +            Err(error)
 +                if error
 +                    .downcast_ref::<BackendRequestError>()
@@ -93,7 +94,8 @@
 +                {
 +                    Ok(refreshed) => {
 +                        result.plan_type = refreshed.account_plan_type();
-+                        self.fetch_session_usage(&refreshed).await
++                        let response = self.fetch_session_usage(&refreshed).await;
++                        (refreshed, response)
 +                    }
 +                    Err(refresh_error) => {
 +                        result.login_expired = matches!(
@@ -105,8 +107,12 @@
 +                    }
 +                }
 +            }
-+            other => other,
++            other => (auth, other),
 +        };
++        result.subscription_active_until = auth
++            .get_token_data()
++            .ok()
++            .and_then(|tokens| tokens.subscription_active_until());
 +        let response = match response {
 +            Ok(response) => response,
 +            Err(error) => {
@@ -119,14 +125,17 @@
 +        if response.account_id.is_some_and(|id| id != params.account_id)
 +            || response.user_id.is_some() && response.user_id != auth.get_chatgpt_user_id()
 +        {
++            result.subscription_active_until = None;
 +            result.error = Some("Usage identity mismatch".into());
 +            return result;
 +        }
-+        result.plan_type = response
-+            .rate_limits
-+            .first()
-+            .and_then(|limit| limit.plan_type)
-+            .or(result.plan_type);
++        if let Some(plan) = response.rate_limits.first().and_then(|limit| limit.plan_type)
++            && Some(plan) != result.plan_type
++        {
++            // The saved period belongs to the old plan.
++            result.plan_type = Some(plan);
++            result.subscription_active_until = None;
++        }
 +        result.limits = response.rate_limits.into_iter().map(Into::into).collect();
 +        result
 +    }
@@ -942,7 +951,7 @@
  #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
  #[serde(rename_all = "camelCase")]
  #[ts(export_to = "v2/")]
-@@ -239,8 +251,48 @@
+@@ -239,8 +251,51 @@
  #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
  #[serde(rename_all = "camelCase")]
  #[ts(export_to = "v2/")]
@@ -957,6 +966,9 @@
 +#[ts(export_to = "v2/")]
 +pub struct AccountSessionUsageResponse {
 +    pub plan_type: Option<PlanType>,
++    /// End of the last recorded subscription period (Unix seconds).
++    #[ts(type = "number | null")]
++    pub subscription_active_until: Option<i64>,
 +    pub limits: Vec<RateLimitSnapshot>,
 +    pub error: Option<String>,
 +    pub login_expired: bool,
@@ -1057,6 +1069,73 @@
      },
      FeatureSpec {
          id: Feature::SecretAuthStorage,
+--- a/codex-rs/login/src/token_data.rs
++++ b/codex-rs/login/src/token_data.rs
+@@ -34,6 +34,30 @@
+ }
+
+ impl TokenData {
++    /// End of the recorded subscription period in Unix seconds, for display only.
++    pub fn subscription_active_until(&self) -> Option<i64> {
++        #[derive(Deserialize)]
++        struct Claims {
++            #[serde(rename = "https://api.openai.com/auth")]
++            auth: Subscription,
++        }
++        #[derive(Deserialize)]
++        struct Subscription {
++            chatgpt_account_id: String,
++            chatgpt_subscription_active_until: DateTime<Utc>,
++        }
++
++        // Workspace switching can project a different plan onto the parsed ID token.
++        // Read both fields from the original claim without making login depend on it.
++        let subscription = decode_jwt_payload::<Claims>(&self.id_token.raw_jwt)
++            .ok()?
++            .auth;
++        if self.account_id.as_deref()? != subscription.chatgpt_account_id {
++            return None;
++        }
++        Some(subscription.chatgpt_subscription_active_until.timestamp())
++    }
++
+     /// Stable across refreshes and workspace changes, including logins that predate login_owner_id.
+     pub(crate) fn managed_session_id(&self) -> Option<&str> {
+         let user_id = self
+--- a/codex-rs/login/src/token_data_tests.rs
++++ b/codex-rs/login/src/token_data_tests.rs
+@@ -50,6 +50,31 @@
+ }
+
+ #[test]
++fn subscription_date_belongs_to_the_original_workspace() -> serde_json::Result<()> {
++    let login = |until: &str| {
++        serde_json::from_value::<TokenData>(serde_json::json!({
++            "account_id": "first",
++            "id_token": fake_jwt(serde_json::json!({
++                "exp": 999999,
++                "https://api.openai.com/auth": {
++                    "chatgpt_account_id": "first",
++                    "chatgpt_subscription_active_until": until
++                }
++            })),
++            "access_token": "",
++            "refresh_token": ""
++        }))
++    };
++    let mut tokens = login("1970-01-02T01:00:00+08:00")?;
++    assert_eq!(tokens.subscription_active_until(), Some(61_200));
++    tokens.account_id = Some("second".into());
++    tokens.id_token.chatgpt_account_id = tokens.account_id.clone();
++    assert_eq!(tokens.subscription_active_until(), None);
++    assert_eq!(login("bad date")?.subscription_active_until(), None);
++    Ok(())
++}
++
++#[test]
+ fn id_token_info_parses_email_and_plan() {
+     let fake_jwt = fake_jwt(serde_json::json!({
+         "email": "user@example.com",
 --- a/codex-rs/login/src/auth/manager/saved_accounts.rs
 +++ b/codex-rs/login/src/auth/manager/saved_accounts.rs
 @@ -12,6 +12,7 @@
@@ -2148,7 +2227,7 @@
      };
 --- /dev/null
 +++ b/codex-rs/tui/src/app/account_menu/picker.rs
-@@ -0,0 +1,1396 @@
+@@ -0,0 +1,1493 @@
 +//! A session picker for local logins. The account index is stable for this page's lifetime.
 +//! Only the visible order changes during filtering, sorting and background quota reads.
 +
@@ -2162,8 +2241,10 @@
 +use crate::line_truncation::middle_label;
 +use crate::provider_guard::text;
 +use crate::resume_picker::AltScreenGuard;
++use crate::style::StatusTone;
 +use crate::style::secondary_text_style;
 +use crate::style::selection_style;
++use crate::style::status_style;
 +use crate::tui::TuiEvent;
 +use crate::width::display_width;
 +use chrono::DateTime;
@@ -2175,6 +2256,7 @@
 +use codex_app_server_protocol::AccountSessionUsageResponse;
 +use codex_app_server_protocol::RateLimitSnapshot;
 +use codex_app_server_protocol::SpendControlUnit;
++use codex_protocol::account::PlanType;
 +use crossterm::event::KeyCode;
 +use crossterm::event::KeyEvent;
 +use crossterm::event::KeyEventKind;
@@ -2652,6 +2734,7 @@
 +        .await
 +        .unwrap_or_else(|error| AccountSessionUsageResponse {
 +            plan_type: None,
++            subscription_active_until: None,
 +            limits: Vec::new(),
 +            error: Some(match error {
 +                TypedRequestError::Server { source, .. } => format!("RPC {}", source.code),
@@ -2968,6 +3051,53 @@
 +    line
 +}
 +
++fn subscription_line(
++    usage: &AccountSessionUsageResponse,
++    now: DateTime<Local>,
++    width: usize,
++) -> Option<Line<'static>> {
++    if matches!(usage.plan_type?, PlanType::Free | PlanType::Unknown) {
++        return None;
++    }
++    let end = match usage
++        .subscription_active_until
++        .and_then(|ts| DateTime::from_timestamp(ts, 0))
++    {
++        Some(end) => end.with_timezone(&Local),
++        None => return Some(Line::from(text("    End date unknown")).dim()),
++    };
++    let date = end.date_naive();
++    let past = end <= now;
++    let (label, compact) = match past {
++        true => (text("Last recorded end"), text("Last end")),
++        false => (text("Subscribed until"), text("Until")),
++    };
++    let mut line = Line::from(format!("    {label} {date}"));
++    if line.width() > width {
++        let short = format!("{compact} {date}");
++        let indent = width.saturating_sub(display_width(&short)).min(4);
++        line = Line::from(format!("{:indent$}{short}", ""));
++    }
++    // A saved period can predate a renewal. It cannot confirm cancellation.
++    if past {
++        return Some(line.dim());
++    }
++    let days = (date - now.date_naive()).num_days();
++    let remaining = match days {
++        0 => text("today").to_owned(),
++        1 => text("1 day left").to_owned(),
++        _ => text("{days} days left").replace("{days}", &days.to_string()),
++    };
++    if line.width() + display_width(&remaining) + 3 <= width {
++        line.spans.push(Span::raw(format!(" ({remaining})")));
++    }
++    Some(match days {
++        ..=3 => line.style(status_style(StatusTone::Failure)),
++        4..=7 => line.style(status_style(StatusTone::Attention)),
++        _ => line,
++    })
++}
++
 +impl Row {
 +    fn lines(
 +        &self,
@@ -3007,6 +3137,9 @@
 +        let mut lines = vec![title];
 +        if split && !plan.is_empty() {
 +            lines.push(Line::from(format!("    {plan}")));
++        }
++        if let Some(usage) = &self.usage {
++            lines.extend(subscription_line(usage, now, width));
 +        }
 +        let details = lines.len();
 +        if self.loading {
@@ -3387,6 +3520,7 @@
 +        page.selected = 0;
 +        page.rows[0].usage = Some(AccountSessionUsageResponse {
 +            plan_type: None,
++            subscription_active_until: None,
 +            limits: vec![],
 +            error: Some("HTTP 401 token_expired".into()),
 +            login_expired: true,
@@ -3531,6 +3665,48 @@
 +        assert!(page.unchanged(&list));
 +        list[0].selected_workspace_account_id = None;
 +        assert!(!page.unchanged(&list));
++    }
++
++    #[test]
++    fn subscription_dates_follow_the_plan_and_local_calendar() {
++        let now = DateTime::parse_from_rfc3339("2027-01-02T04:00:00Z")
++            .unwrap()
++            .with_timezone(&Local);
++        let mut usage = AccountSessionUsageResponse {
++            plan_type: Some(PlanType::Plus),
++            subscription_active_until: None,
++            limits: vec![],
++            error: None,
++            login_expired: false,
++        };
++        assert_eq!(
++            subscription_line(&usage, now, 48).unwrap().to_string(),
++            text("    End date unknown")
++        );
++        for (days, style) in [
++            (3, status_style(StatusTone::Failure)),
++            (4, status_style(StatusTone::Attention)),
++            (7, status_style(StatusTone::Attention)),
++            (8, Default::default()),
++        ] {
++            let end = now + chrono::Days::new(days);
++            usage.subscription_active_until = Some(end.timestamp());
++            let line = subscription_line(&usage, now, 48).unwrap();
++            assert_eq!(line.style, style);
++            assert!(line.to_string().contains('('));
++            let narrow = subscription_line(&usage, now, 24).unwrap();
++            assert!(narrow.width() <= 24);
++            assert!(narrow.to_string().contains(&end.date_naive().to_string()));
++        }
++        usage.subscription_active_until = Some(now.timestamp());
++        let past = subscription_line(&usage, now, 48).unwrap().to_string();
++        assert_eq!(
++            past,
++            format!("    {} {}", text("Last recorded end"), now.date_naive())
++        );
++        assert!(subscription_line(&usage, now, 22).unwrap().width() <= 22);
++        usage.plan_type = Some(PlanType::Free);
++        assert!(subscription_line(&usage, now, 48).is_none());
 +    }
 +
 +    #[test]
