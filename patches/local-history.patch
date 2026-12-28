@@ -312,3 +312,105 @@
      let (pins, ()) = tokio::join!(pins, pages);
      assert_eq!(pins.unwrap().unwrap(), rows.map(|row| (row, false)));
  }
+--- a/codex-rs/tui/src/app/working_directory.rs
++++ b/codex-rs/tui/src/app/working_directory.rs
+@@ -16,6 +16,7 @@
+ /// Session and configuration prepared before the event loop attaches a managed checkout.
+ pub(super) struct ManagedWorktreeAttach {
+     started: AppServerStartedThread,
++    source_to_archive: Option<ThreadId>,
+     config: Box<Config>,
+     local_settings: crate::local_settings::LocalSettings,
+     keymap: RuntimeKeymap,
+@@ -712,6 +713,10 @@
+         }
+         let attach = ManagedWorktreeAttach {
+             started: transitioned,
++            source_to_archive: (managed_worktree.is_none()
++                && preserve_history
++                && crate::session_resume::cwds_differ(self.config.cwd.as_path(), cwd.as_path()))
++            .then_some(thread_id),
+             config: Box::new(config),
+             local_settings,
+             keymap,
+@@ -737,6 +742,7 @@
+     ) {
+         let ManagedWorktreeAttach {
+             started,
++            source_to_archive,
+             config,
+             local_settings,
+             keymap,
+@@ -804,6 +810,16 @@
+         self.chat_widget.add_info_message(message, /*hint*/ None);
+         self.review_folder_hooks_after_attach(app_server, cwd.to_path_buf())
+             .await;
++        if let Some(source) = source_to_archive
++            && app_server.thread_archive(source).await.is_err()
++        {
++            self.chat_widget.add_warning_message(
++                crate::provider_guard::text(
++                    "Directory changed, but the previous session could not be archived.",
++                )
++                .to_string(),
++            );
++        }
+         tui.frame_requester().schedule_frame();
+     }
+
+--- a/codex-rs/tui/src/app/tests/session_lifecycle_requests.rs
++++ b/codex-rs/tui/src/app/tests/session_lifecycle_requests.rs
+@@ -10058,6 +10058,7 @@
+             recorded_params(&requests, "thread/fork").is_empty(),
+             "{kind}"
+         );
++        assert!(rec(req, "thread/archive").is_empty(), "{kind}");
+         let listed = recorded_params(&requests, "thread/backgroundTerminals/list");
+         let mut ids = listed.iter().zip([original, child]);
+         assert!(ids.all(|(p, id)| p["threadId"] == id.to_string()));
+@@ -10138,6 +10139,7 @@
+     let removed = recorded_params(&requests, "thread/unsubscribe");
+     let archived = recorded_params(&requests, "thread/archive");
+     assert_eq!(removed[0]["threadId"], original.to_string());
++    assert_eq!(archived.len(), 1);
+     assert_eq!(archived[0]["threadId"], removed[1]["threadId"]);
+     // An agent can still be in the picker after its runtime has unloaded.
+     app.agents_mut().upsert(
+@@ -10156,7 +10158,15 @@
+     let forked = app.chat_widget.thread_id().expect("forked thread");
+     assert_ne!(forked, original);
+     let forked_rollout = app.chat_widget.rollout_path().expect("forked rollout");
+-    assert!(fs::read_to_string(&rollout)?.contains("saved history"));
++    assert!(!rollout.exists());
++    let archived = codex_rollout::find_archived_thread_path_by_id_str(
++        codex_home.path(),
++        &original.to_string(),
++        /*state_db_ctx*/ None,
++    )
++    .await?
++    .expect("source archived after /cd");
++    assert!(fs::read_to_string(archived)?.contains("saved history"));
+     let copied = fs::read_to_string(&forked_rollout)?;
+     let meta = codex_rollout::read_session_meta_line(&forked_rollout).await?;
+     let base = meta.meta.history_base;
+@@ -10235,7 +10245,11 @@
+     assert_eq!(params["deferGoalContinuation"], serde_json::json!(true));
+     assert_eq!(&params["runtimeWorkspaceRoots"], &json!([trusted]));
+     assert_eq!(rec(&requests, "hooks/list")[0]["cwds"], json!([trusted]));
+-    for suffix in "start resume settings/update archive".split(' ') {
++    assert_eq!(
++        rec(req, "thread/archive"),
++        vec![json!({"threadId": original.to_string()})]
++    );
++    for suffix in "start resume settings/update".split(' ') {
+         assert!(recorded_params(&requests, &format!("thread/{suffix}")).is_empty());
+     }
+     assert!(rec(req, "thread/metadata/update")[0]["threadId"] == params["threadId"]);
+@@ -10256,6 +10270,7 @@
+         .await;
+     assert!(app.config.bypass_hook_trust && !app.chat_widget.has_active_view());
+     assert!(recorded_params(&requests, "hooks/list").is_empty());
++    assert!(rec(req, "thread/archive").is_empty());
+     app.harness_overrides.bypass_hook_trust = None;
+     app.harness_overrides.permission_profile = None;
+     app.runtime_approval_policy_override = Some(RuntimeApprovalPolicyOverride::Restored(

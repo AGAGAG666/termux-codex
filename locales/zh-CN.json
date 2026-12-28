@@ -675,6 +675,7 @@
   "Detailed": "详细",
   "Diagnose local Codex installation, config, auth, and runtime health": "诊断本机 Codex 的安装、配置、身份验证和运行状况",
   "Directory": "工作目录",
+  "Directory changed, but the previous session could not be archived.": "目录已切换，但旧会话归档失败。",
   "Directory for this server's SQLite logs": "此服务器的 SQLite 日志目录",
   "Directory where request/response dumps should be written as JSON": "将请求和响应以 JSON 格式转储到该目录",
   "Directory:": "工作目录",
