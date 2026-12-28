@@ -1,19 +1,19 @@
 {
   "codex": "0.180.0",
-  "patch_sha256": "f031670372512c288429c7ac65497d54e0cee5126184273294e26c387e87c432",
+  "patch_sha256": "35142eb881a0982668d4d21e117102dbdadc901b402313aba9bed73225d3a960",
   "build_inputs": {
     "patches/localization.patch": "af1b16454c97d568db04355b10a8c06856c5a50e1dade31b221dd1a2d069e961",
-    "locales/zh-CN.json": "e333c7148c2e8cc39cbb15d460110476b8abc37da6b566722e83aebb197e6343",
+    "locales/zh-CN.json": "822bff9eb948bc519b8c6f6e9d0fdd9e82cb08f253eac3ddd70b10c8fb37cb0f",
     ".github/scripts/localize.py": "2f5389b488b517e3608a6cab895a98dc541d484351ba14630ff9a060026f7541",
     ".github/scripts/sync.py": "b5bc80ff1fd57640af6f3cf09314c47fe7dc7daa7852bb7a9bf5f1b663c80ff9",
     ".github/workflows/termux.yml": "d52709819896eb67010a0b332e4f994315cdbfdec419f20be588b7078c877e05"
   },
   "termux": "a388fb4a9aa7c97e8cdef802f4ef769503266aa8",
-  "serial": 19,
+  "serial": 20,
   "source": "https://codeload.github.com/openai/codex/tar.gz/refs/tags/rust-v0.180.0",
   "sha256": "fe7c2c5b7f594c902a23098c88529020372ad0f48227b2a01c16a15c7a6d115d",
-  "package": "0.180.0-0.localhistory19",
-  "package_sha256": "65a94f8b25dce6ce25e5ed388356bb347c8824bc04b066028ef62dac59a8bb6f",
+  "package": "0.180.0-0.localhistory20",
+  "package_sha256": "e9bca96c6023ac70c7ee3eb37edcccd753aa88d403fe57d94c94e19fd7ade6b1",
   "localization": {
     "status": "bilingual",
     "unmatched": 0,
